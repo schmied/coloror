@@ -272,7 +272,8 @@ public:
     }
 
     // step 4: compute global intra, inter, hue-neighbor, and overall delta_e over new-new and new-fixed pairs
-    float min_intra = inf;
+    const float inf_f = std::numeric_limits<float>::infinity();
+    float min_intra = inf_f;
     for (std::size_t k = 0; k < n; ++k) {
       if (_teams[k].players.size() >= 2 || (!_teams[k].players.empty() && !fixed_for_team[k].empty()))
         min_intra = std::min(min_intra, _teams[k].min_intra_delta_e);
@@ -293,7 +294,7 @@ public:
         }
       }
     }
-    const float min_inter = std::isfinite(min_inter_sq) ? static_cast<float>(std::sqrt(min_inter_sq)) : inf;
+    const float min_inter = std::isfinite(min_inter_sq) ? static_cast<float>(std::sqrt(min_inter_sq)) : inf_f;
 
     // compute hue-neighbor delta_e across the chromatic prefix of _teams, excluding the trailing achromatic team
     std::size_t chrom_n = n;
