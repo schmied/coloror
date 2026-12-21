@@ -4,6 +4,37 @@ header-only C++23 library for generating perceptually uniformly distributed, max
 
 live demo: [schmied.github.io/coloror](https://schmied.github.io/coloror/)
 
+## minimal example
+
+```cpp
+#include "coloror/coloror.h"
+
+int main() {
+  const coloror::grid palette_grid;
+  const coloror::sectors hue_sectors(palette_grid, {4, 4, 4, 4});
+  const coloror::mode_team palette(hue_sectors);
+
+  for (const auto &t : palette) {
+    // t.players holds up to t.count maximally distinguishable srgb8/oklab/oklch samples
+  }
+}
+```
+
+## build and test
+
+requires a C++23 compiler, CMake >= 3.27, and SDL2 for the demo (or Emscripten for the web demo)
+
+```sh
+./build.sh        # incremental build (pass "clean" for a full rebuild)
+ctest --test-dir build --output-on-failure
+```
+
+web build (emits `build-web/index.html`, `index.js`, `index.wasm`):
+
+```sh
+./build-web.sh    # incremental build (pass "clean" for a full rebuild)
+```
+
 ## headers
 
 - `coloror.h` - umbrella header including the full library
@@ -13,12 +44,6 @@ live demo: [schmied.github.io/coloror](https://schmied.github.io/coloror/)
 - `sectors.h` - circular hue-wheel sector partitioning
 - `mode_ffa.h` - free-for-all color selection and ordering
 - `mode_team.h` - team player color selection and ordering
-
-## color pipeline
-
-```text
-sRGB8 <---quantize---> sRGB <---EOTF/OETF---> linear sRGB <---matrix---> Oklab <---> OkLCh
-```
 
 ## terminology
 
@@ -62,33 +87,8 @@ sRGB8 <---quantize---> sRGB <---EOTF/OETF---> linear sRGB <---matrix---> Oklab <
 - **player** - individual color assigned to a participant
 - **team** - group of players sharing a sector (or the achromatic axis) for visual cohesion
 
-## minimal example
+## color pipeline
 
-```cpp
-#include "coloror/coloror.h"
-
-int main() {
-  const coloror::grid palette_grid;
-  const coloror::sectors hue_sectors(palette_grid, {4, 4, 4, 4});
-  const coloror::mode_team palette(hue_sectors);
-
-  for (const auto &t : palette) {
-    // t.players holds up to t.count maximally distinguishable srgb8/oklab/oklch samples
-  }
-}
-```
-
-## build and test
-
-requires a C++23 compiler, CMake >= 3.27, and SDL2 for the demo (or Emscripten for the web demo)
-
-```sh
-./build.sh        # incremental build (pass "clean" for a full rebuild)
-ctest --test-dir build --output-on-failure
-```
-
-web build (emits `build-web/index.html`, `index.js`, `index.wasm`):
-
-```sh
-./build-web.sh    # incremental build (pass "clean" for a full rebuild)
+```text
+sRGB8 <---quantize---> sRGB <---EOTF/OETF---> linear sRGB <---matrix---> Oklab <---> OkLCh
 ```
