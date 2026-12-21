@@ -1,0 +1,62 @@
+# SPDX-FileCopyrightText: 2026 Michael Schmiedgen
+# SPDX-License-Identifier: 0BSD
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cxx: [g++, clang++]
+    steps:
+      - name: checkout
+        uses: actions/checkout@v7
+
+      - name: install sdl2
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsdl2-dev
+
+      - name: build and test
+        env:
+          CXX: ${{ matrix.cxx }}
+        run: |
+          sh ./build.sh
+          ctest --test-dir build --output-on-failure
+
+      - name: build and test without demo
+        run: |
+          cmake -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DCOLOROR_BUILD_DEMO=OFF -S . -B build-nodemo
+          cmake --build build-nodemo --parallel
+          ctest --test-dir build-nodemo --output-on-failure
+
+  web:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: checkout
+        uses: actions/checkout@v7
+
+      - name: setup emsdk
+        uses: emscripten-core/setup-emsdk@v15
+        with:
+          version: 7.0.5
+          actions-cache-folder: emsdk-cache
+
+      - name: build web demo
+        run: |
+          sh ./build-web.sh
+          test -f build-web/index.html
+          test -f build-web/index.js
+          test -f build-web/index.wasm

@@ -1,0 +1,17 @@
+BasedOnStyle:       LLVM
+ColumnLimit:        120
+
+IncludeBlocks:      Regroup
+IncludeCategories:
+  - Regex:          '^<[[:alpha:]_]+>$'
+    Priority:       1
+    CaseSensitive:  true
+  - Regex:          '^<[[:alnum:]_.]+>$'
+    Priority:       2
+    CaseSensitive:  false
+  - Regex:          '^<[[:alnum:]_./]+>$'
+    Priority:       3
+    CaseSensitive:  false
+  - Regex:          '^".*"$'
+    Priority:       4
+    CaseSensitive:  false
