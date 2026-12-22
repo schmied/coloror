@@ -5,13 +5,14 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "s/log.h"
-#include "test.h"
+#include "s/test.h"
 
 namespace {
 
@@ -195,5 +196,5 @@ int main() {
   test_ring_wrap();
   test_snapshot_reentrancy();
   test_sanitize_and_save();
-  return test::finish();
+  return s::test::finish();
 }

@@ -3,11 +3,12 @@
 
 #include <cmath>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
 
 #include "s/gui.h"
-#include "test.h"
+#include "s/test.h"
 
 namespace {
 
@@ -28,6 +29,24 @@ public:
     _sdl.end_frame();
   }
 };
+
+// non-copyable, non-movable state verifying in-place construction in s::gui::run
+struct non_movable {
+  int count{7}; // initial counter value
+  non_movable() = default;
+  non_movable(const non_movable &) = delete;
+  non_movable &operator=(const non_movable &) = delete;
+  non_movable(non_movable &&) = delete;
+  non_movable &operator=(non_movable &&) = delete;
+};
+
+// taps a keyboard key across two rendered frames (down then up)
+template <typename RenderFn> void tap_key(ImGuiIO &io, ImGuiKey key, RenderFn &&render) {
+  io.AddKeyEvent(key, true);
+  render();
+  io.AddKeyEvent(key, false);
+  render();
+}
 
 // tests golden-ratio spacing metrics and non-finite/negative input guards
 void test_spacing() {
@@ -88,6 +107,13 @@ void test_formatting() {
 
   CHECK(s::gui::fmt_float(1.25, 2, 2) == " 1.25");
   CHECK(s::gui::fmt_float(-1e-9, 1, 3) == "0.000");
+  CHECK(s::gui::fmt_float(-0.0, 1, 3) == "0.000");
+  CHECK(s::gui::fmt_float(0.0005, 1, 3) == "0.001");
+  CHECK(s::gui::fmt_float(-0.0005, 1, 3) == "-0.001");
+  CHECK(s::gui::fmt_float(-0.00049, 1, 3) == "0.000");
+  CHECK(s::gui::fmt_float(-0.5, 1, 0) == "0");
+  CHECK(s::gui::fmt_float(-0.5, 1, 0, true) == "+0");
+  CHECK(s::gui::fmt_float(-5e-7, 1, 6) == "0.000000");
   CHECK(s::gui::fmt_float(0.5, 1, 2, true) == "+0.50");
   CHECK(s::gui::fmt_float(1.0, 1, -3) == "1");
   CHECK(s::gui::fmt_float(1.0, 1, 20).size() == 14);
@@ -103,10 +129,13 @@ void test_slider_fmt_and_scoped_value() {
   CHECK(s::gui::detail::valid_slider_fmt<int>("%02dpx"));
   CHECK(!s::gui::detail::valid_slider_fmt<int>("%.2f"));
   CHECK(!s::gui::detail::valid_slider_fmt<int>("%d %d"));
+  CHECK(!s::gui::detail::valid_slider_fmt<int>("%#d"));
+  CHECK(!s::gui::detail::valid_slider_fmt<int>("%#i"));
   CHECK(!s::gui::detail::valid_slider_fmt<int>(nullptr));
   CHECK(!s::gui::detail::valid_slider_fmt<int>(""));
 
   CHECK(s::gui::detail::valid_slider_fmt<float>("%.3f"));
+  CHECK(s::gui::detail::valid_slider_fmt<float>("%#.0f"));
   CHECK(s::gui::detail::valid_slider_fmt<float>("%% %.2f%%"));
   CHECK(!s::gui::detail::valid_slider_fmt<float>("%d"));
   CHECK(!s::gui::detail::valid_slider_fmt<float>("%.2147483648f"));
@@ -117,12 +146,20 @@ void test_slider_fmt_and_scoped_value() {
 
   CHECK(s::gui::detail::format_precision("%f") == -1);
   CHECK(s::gui::detail::format_precision("%.3f") == 3);
+  CHECK(s::gui::detail::format_precision("%.2e") == -1);
+  CHECK(s::gui::detail::format_precision("%.2E") == -1);
+  CHECK(s::gui::detail::format_precision("%.2g") == -1);
+  CHECK(s::gui::detail::format_precision("%.2G") == -1);
   CHECK(s::gui::detail::format_precision("%% %.2f") == 2);
+  CHECK(s::gui::detail::format_precision("%d.2f") == -1);
+  CHECK(s::gui::detail::format_precision("%+06.2f") == 2);
+  CHECK(s::gui::detail::format_precision("%.f") == 0);
   CHECK(s::gui::detail::format_precision("%.2147483648f") == 9);
 
   const float r0 = s::gui::detail::round_to_format(-0.0001f, "%.2f");
   CHECK(r0 == 0.0f && !std::signbit(r0));
   CHECK_NEAR(s::gui::detail::round_to_format(1.236f, "%.2f"), 1.24f, 1e-6f);
+  CHECK_NEAR(s::gui::detail::round_to_format(0.0005f, "%.2e"), 0.0005f, 1e-7f);
   CHECK(s::gui::detail::format_slider_value("%.2f", 1.5f) == "1.50");
   CHECK(s::gui::detail::format_slider_value("%d", 12) == "12");
 
@@ -190,6 +227,37 @@ void test_layout_and_popups(headless_gui &gui) {
   gui.run_frame(draw_two_tabs);
   CHECK(!reentrant_ran);
   CHECK(st.active_tab == "second");
+
+  // hstack in user_area resets user_tile_count per slot and aligns sibling tiles
+  int slot0_count = -1;
+  int slot1_count = -1;
+  float slot0_y = -1.0f;
+  float slot1_y = -2.0f;
+  auto draw_user_hstack = [&] {
+    s::gui::frame(running, [&] {
+      s::gui::tab(
+          "user_split",
+          [&] {
+            s::gui::tile("top", [] {});
+            s::gui::hstack(
+                [&] {
+                  slot0_count = st.user_tile_count;
+                  s::gui::tile("left", [&] { slot0_y = ImGui::GetCursorScreenPos().y; });
+                },
+                [&] {
+                  slot1_count = st.user_tile_count;
+                  s::gui::tile("right", [&] { slot1_y = ImGui::GetCursorScreenPos().y; });
+                });
+          },
+          [] {});
+    });
+  };
+  s::gui::select_tab("user_split");
+  gui.run_frame(draw_user_hstack);
+  gui.run_frame(draw_user_hstack);
+  CHECK(slot0_count == 0);
+  CHECK(slot1_count == 0);
+  CHECK_NEAR(slot0_y, slot1_y, 1e-4f);
 
   // tooltip gating with mouse_moved and popup_open across root and nested popup levels
   {
@@ -275,20 +343,20 @@ void test_controls_and_slider_nav(headless_gui &gui) {
               s::gui::number("n", "42", nullptr, "  (ok)");
               s::gui::swatch("sw", {{IM_COL32(255, 0, 0, 255), "r", IM_COL32(255, 255, 255, 255)}}, 0.0f, "note");
               s::gui::gap();
-              (void)s::gui::checkbox("cb", flag);
+              s::gui::checkbox("cb", flag);
               (void)s::gui::button("btn", "press");
               CHECK(s::gui::button_grid("bg_empty", std::span<const char *const>{}) == -1);
               CHECK(s::gui::button_grid("bg", {"a", nullptr, "c"}) == -1);
-              (void)s::gui::combo("ci", combo_i, {"x", "y"});
-              (void)s::gui::combo("ce", combo_e, {"alpha", "beta"});
-              (void)s::gui::radio("ri", radio_i, {"x", "y"});
-              (void)s::gui::radio("re", radio_e, {"alpha", "beta"});
-              (void)s::gui::slider("si", int_val, 10, 0);
-              (void)s::gui::slider("sf", flt_val, qnan, qnan);
-              (void)s::gui::slider("sc", flt_val, 0.0f, 1.0f, [](float v) { return s::gui::fmt_float(v, 1, 2); });
-              (void)s::gui::slider_range("lo", "hi", lo, hi, qnan, 1.0f);
-              (void)s::gui::slider_strip("st", strip_vals, 0, 100, "s");
-              (void)s::gui::slider_strip("ste", strip_vals, 0, 100, "s", strip_en);
+              s::gui::combo("ci", combo_i, {"x", "y"});
+              s::gui::combo("ce", combo_e, {"alpha", "beta"});
+              s::gui::radio("ri", radio_i, {"x", "y"});
+              s::gui::radio("re", radio_e, {"alpha", "beta"});
+              s::gui::slider("si", int_val, 10, 0);
+              s::gui::slider("sf", flt_val, qnan, qnan);
+              s::gui::slider("sc", flt_val, 0.0f, 1.0f, [](float v) { return s::gui::fmt_float(v, 1, 2); });
+              s::gui::slider_range("lo", "hi", lo, hi, qnan, 1.0f);
+              s::gui::slider_strip("st", strip_vals, 0, 100, "s");
+              s::gui::slider_strip("ste", strip_vals, 0, 100, "s", strip_en);
             });
           },
           [] {});
@@ -297,6 +365,27 @@ void test_controls_and_slider_nav(headless_gui &gui) {
   s::gui::select_tab("widgets");
   gui.run_frame(draw_widgets);
   gui.run_frame(draw_widgets);
+
+  // button_grid with zero spacing and empty/null labels avoids division by zero
+  auto draw_zero_spacing_buttons = [&] {
+    s::gui::frame(
+        running,
+        [&] {
+          s::gui::tab(
+              "zero_bg",
+              [&] {
+                s::gui::tile("t", [&] {
+                  CHECK(s::gui::button_grid("empty_str", {""}) == -1);
+                  CHECK(s::gui::button_grid("null_str", {nullptr}) == -1);
+                });
+              },
+              [] {});
+        },
+        s::gui::layout{.spacing = 0.0f});
+  };
+  s::gui::select_tab("zero_bg");
+  gui.run_frame(draw_zero_spacing_buttons);
+  gui.run_frame(draw_zero_spacing_buttons);
 
   // verify Enter/Space locks edit mode and axis arrows adjust value without losing focus
   auto check_keyboard_slider = [&](bool vertical, ImGuiKey activate_key) {
@@ -312,16 +401,16 @@ void test_controls_and_slider_nav(headless_gui &gui) {
               [&] {
                 s::gui::tile("nav_t", [&] {
                   const auto fmt_fn = [](int x) { return std::to_string(x); };
-                  (void)s::gui::detail::slider_control<false>(ImVec2{120.0f, 24.0f}, other, 0, 10, "%d", fmt_fn);
+                  s::gui::detail::slider_control<false>(ImVec2{120.0f, 24.0f}, other, 0, 10, "%d", fmt_fn);
                   ImGui::PushID(vertical ? 2 : 1);
                   if (focus_now) {
                     ImGui::SetKeyboardFocusHere();
                     ImGui::SetNavCursorVisible(true);
                   }
                   if (vertical)
-                    (void)s::gui::detail::slider_control<true>(ImVec2{24.0f, 100.0f}, v, 0, 10, "%d", fmt_fn);
+                    s::gui::detail::slider_control<true>(ImVec2{24.0f, 100.0f}, v, 0, 10, "%d", fmt_fn);
                   else
-                    (void)s::gui::detail::slider_control<false>(ImVec2{120.0f, 24.0f}, v, 0, 10, "%d", fmt_fn);
+                    s::gui::detail::slider_control<false>(ImVec2{120.0f, 24.0f}, v, 0, 10, "%d", fmt_fn);
                   ImGui::PopID();
                 });
               },
@@ -345,26 +434,17 @@ void test_controls_and_slider_nav(headless_gui &gui) {
 
     const ImGuiKey inc_key = vertical ? ImGuiKey_UpArrow : ImGuiKey_RightArrow;
     const ImGuiKey dec_key = vertical ? ImGuiKey_DownArrow : ImGuiKey_LeftArrow;
-    io.AddKeyEvent(inc_key, true);
-    render_one(false);
-    io.AddKeyEvent(inc_key, false);
-    render_one(false);
+    tap_key(io, inc_key, [&] { render_one(false); });
     CHECK(v == 6);
     CHECK(other == 5);
     CHECK(st.slider_edit_id == locked_id);
 
-    io.AddKeyEvent(dec_key, true);
-    render_one(false);
-    io.AddKeyEvent(dec_key, false);
-    render_one(false);
+    tap_key(io, dec_key, [&] { render_one(false); });
     CHECK(v == 5);
     CHECK(other == 5);
     CHECK(st.slider_edit_id == locked_id);
 
-    io.AddKeyEvent(ImGuiKey_Escape, true);
-    render_one(false);
-    io.AddKeyEvent(ImGuiKey_Escape, false);
-    render_one(false);
+    tap_key(io, ImGuiKey_Escape, [&] { render_one(false); });
     CHECK(st.slider_edit_id == 0);
   };
 
@@ -373,10 +453,280 @@ void test_controls_and_slider_nav(headless_gui &gui) {
   check_keyboard_slider(true, ImGuiKey_Enter);
   check_keyboard_slider(true, ImGuiKey_Space);
 
+  // verify s::gui::active() reflects keyboard edit mode on s::gui::slider and resets on non-editing fields
+  {
+    int fv = 5;
+    bool slider_active = false;
+    bool text_active = true;
+    st.slider_edit_id = 0;
+    st.slider_edit_seen = false;
+    auto render_field = [&](bool focus_now) {
+      gui.run_frame([&] {
+        s::gui::frame(running, [&] {
+          s::gui::tab(
+              "field_nav",
+              [&] {
+                s::gui::tile("field_nav_t", [&] {
+                  if (focus_now) {
+                    ImGui::SetKeyboardFocusHere();
+                    ImGui::SetNavCursorVisible(true);
+                  }
+                  s::gui::slider("fslider", fv, 0, 10);
+                  slider_active = s::gui::active();
+                  s::gui::text("ftext", "plain");
+                  text_active = s::gui::active();
+                });
+              },
+              [] {});
+        });
+      });
+    };
+    s::gui::select_tab("field_nav");
+    render_field(false);
+    render_field(true);
+    render_field(false);
+    ImGuiIO &io = ImGui::GetIO();
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    render_field(false);
+    const ImGuiID locked_id = st.slider_edit_id;
+    CHECK(locked_id != 0);
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    render_field(false);
+    CHECK(st.slider_edit_id == locked_id);
+    CHECK(slider_active);
+    CHECK(!text_active);
+    tap_key(io, ImGuiKey_Escape, [&] { render_field(false); });
+    CHECK(st.slider_edit_id == 0);
+    CHECK(!slider_active);
+    CHECK(!text_active);
+  }
+
+  // verify int slider keyboard stepping clamps at INT_MAX/INT_MIN without 32-bit long overflow
+  {
+    const auto check_int_bound = [&](int init, int min_v, int max_v, ImGuiKey key) {
+      int iv = init;
+      st.slider_edit_id = 0;
+      st.slider_edit_seen = false;
+      auto render_bound = [&](bool focus_now) {
+        gui.run_frame([&] {
+          s::gui::frame(running, [&] {
+            s::gui::tab(
+                "int_bound",
+                [&] {
+                  s::gui::tile("int_bound_t", [&] {
+                    if (focus_now) {
+                      ImGui::SetKeyboardFocusHere();
+                      ImGui::SetNavCursorVisible(true);
+                    }
+                    s::gui::slider("bound", iv, min_v, max_v);
+                  });
+                },
+                [] {});
+          });
+        });
+      };
+      s::gui::select_tab("int_bound");
+      render_bound(false);
+      render_bound(true);
+      render_bound(false);
+      ImGuiIO &io = ImGui::GetIO();
+      io.AddKeyEvent(ImGuiKey_Enter, true);
+      render_bound(false);
+      CHECK(st.slider_edit_id != 0);
+      io.AddKeyEvent(ImGuiKey_Enter, false);
+      render_bound(false);
+      tap_key(io, key, [&] { render_bound(false); });
+      CHECK(iv == init);
+      tap_key(io, ImGuiKey_Escape, [&] { render_bound(false); });
+      CHECK(st.slider_edit_id == 0);
+    };
+    check_int_bound(std::numeric_limits<int>::max(), 0, std::numeric_limits<int>::max(), ImGuiKey_RightArrow);
+    check_int_bound(std::numeric_limits<int>::min(), std::numeric_limits<int>::min(), 0, ImGuiKey_LeftArrow);
+  }
+
+  // verify slider_edit_id clears at the end of the same frame a locked slider disappears on tab switch
+  {
+    int tv = 5;
+    st.slider_edit_id = 0;
+    st.slider_edit_seen = false;
+    auto render_switch = [&](bool focus_now) {
+      gui.run_frame([&] {
+        s::gui::frame(running, [&] {
+          s::gui::tab(
+              "edit_tab",
+              [&] {
+                s::gui::tile("edit_tab_t", [&] {
+                  if (focus_now) {
+                    ImGui::SetKeyboardFocusHere();
+                    ImGui::SetNavCursorVisible(true);
+                  }
+                  s::gui::slider("tslider", tv, 0, 10);
+                });
+              },
+              [] {});
+          s::gui::tab("other_tab", [] {}, [] {});
+        });
+      });
+    };
+    s::gui::select_tab("edit_tab");
+    render_switch(false);
+    render_switch(true);
+    render_switch(false);
+    ImGuiIO &io = ImGui::GetIO();
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    render_switch(false);
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    CHECK(st.slider_edit_id != 0);
+    s::gui::select_tab("other_tab");
+    render_switch(false);
+    if (st.active_tab != "other_tab")
+      render_switch(false);
+    CHECK(st.active_tab == "other_tab");
+    CHECK(st.slider_edit_id == 0);
+  }
+
+  // verify slider_range recovers cleanly when the partner endpoint starts as NaN
+  {
+    const auto check_range_nan = [&](float init_lo, float init_hi, bool edit_hi, ImGuiKey step_key) {
+      float rlo = init_lo;
+      float rhi = init_hi;
+      st.slider_edit_id = 0;
+      st.slider_edit_seen = false;
+      auto render_range = [&](bool focus_now) {
+        gui.run_frame([&] {
+          s::gui::frame(running, [&] {
+            s::gui::tab(
+                "range_nan",
+                [&] {
+                  s::gui::tile("range_nan_t", [&] {
+                    if (focus_now) {
+                      ImGui::SetKeyboardFocusHere();
+                      ImGui::SetNavCursorVisible(true);
+                    }
+                    s::gui::slider_range("rlo", "rhi", rlo, rhi, 0.0f, 1.0f, "%.2f");
+                  });
+                },
+                [] {});
+          });
+        });
+      };
+      s::gui::select_tab("range_nan");
+      render_range(false);
+      render_range(true);
+      render_range(false);
+      ImGuiIO &io = ImGui::GetIO();
+      if (edit_hi)
+        tap_key(io, ImGuiKey_Tab, [&] { render_range(false); });
+      io.AddKeyEvent(ImGuiKey_Enter, true);
+      render_range(false);
+      CHECK(st.slider_edit_id != 0);
+      io.AddKeyEvent(ImGuiKey_Enter, false);
+      render_range(false);
+      tap_key(io, step_key, [&] { render_range(false); });
+      CHECK(std::isfinite(rlo) && std::isfinite(rhi));
+      CHECK(rlo <= rhi);
+      tap_key(io, ImGuiKey_Escape, [&] { render_range(false); });
+      CHECK(st.slider_edit_id == 0);
+    };
+    check_range_nan(0.2f, qnan, false, ImGuiKey_RightArrow);
+    check_range_nan(qnan, 0.8f, true, ImGuiKey_LeftArrow);
+  }
+
+  // verify clicking directly on a grab handle without moving never shifts value
+  {
+    int v_int = 180;
+    float v_flt = 0.500f;
+    bool v_int_changed = false;
+    bool v_flt_changed = false;
+    ImVec2 v_origin{};
+    ImVec2 h_origin{};
+    float frame_h = 0.0f;
+    auto render_grab_click = [&] {
+      gui.run_frame([&] {
+        s::gui::frame(running, [&] {
+          s::gui::tab(
+              "grab_click",
+              [&] {
+                s::gui::tile("grab_click_t", [&] {
+                  frame_h = ImGui::GetFrameHeight();
+                  v_origin = ImGui::GetCursorScreenPos();
+                  ImGui::PushID(1);
+                  v_int_changed = s::gui::detail::slider_control<true>(ImVec2{frame_h, 128.0f}, v_int, 0, 359, "%d",
+                                                                       [](int x) { return std::to_string(x); });
+                  ImGui::PopID();
+                  h_origin = ImGui::GetCursorScreenPos();
+                  ImGui::PushID(2);
+                  v_flt_changed =
+                      s::gui::detail::slider_control<false>(ImVec2{frame_h + 201.0f, frame_h}, v_flt, 0.0f, 1.0f,
+                                                            "%.3f", [](float x) { return s::gui::fmt_float(x, 1, 3); });
+                  ImGui::PopID();
+                });
+              },
+              [] {});
+        });
+      });
+    };
+    s::gui::select_tab("grab_click");
+    render_grab_click();
+    render_grab_click();
+
+    ImGuiIO &io = ImGui::GetIO();
+    const float v_travel = std::max(0.0f, 128.0f - frame_h);
+    const float v_grab_y = std::round((1.0f - 180.0f / 359.0f) * v_travel);
+    io.AddMousePosEvent(v_origin.x + 0.5f * frame_h, v_origin.y + v_grab_y + 0.5f * frame_h);
+    render_grab_click();
+    io.AddMouseButtonEvent(0, true);
+    render_grab_click();
+    CHECK(!v_int_changed);
+    CHECK(v_int == 180);
+    io.AddMouseButtonEvent(0, false);
+    render_grab_click();
+
+    const float h_grab_x = std::round(0.5f * 201.0f);
+    io.AddMousePosEvent(h_origin.x + h_grab_x + 0.5f * frame_h, h_origin.y + 0.5f * frame_h);
+    render_grab_click();
+    io.AddMouseButtonEvent(0, true);
+    render_grab_click();
+    CHECK(!v_flt_changed);
+    CHECK_NEAR(v_flt, 0.500f, 1e-6f);
+    io.AddMouseButtonEvent(0, false);
+    render_grab_click();
+  }
+
   {
     s::gui::detail::scoped_value run_guard(st.in_run, true);
     CHECK_THROWS(std::logic_error, s::gui::run("nested", [](bool &) {}));
+    CHECK_THROWS(std::logic_error, s::gui::run<non_movable>("nested_default", [](non_movable &, bool &) {}));
+    CHECK_THROWS(std::logic_error, s::gui::run("nested_value", 0.5f, [](float &, bool &) {}));
   }
+}
+
+// tests stateful s::gui::run overloads with in-place non-movable state and initial value state
+void test_run_stateful() {
+  auto &st = s::gui::detail::state();
+  st.has_initial_mouse = true;
+  st.mouse_moved = true;
+  st.active_tab = "stale";
+  s::gui::select_tab("expected");
+  bool reset_ok = false;
+  int seen_default = 0;
+  s::gui::run<non_movable>("run_default", [&](non_movable &state, bool &running) {
+    if (seen_default == 0)
+      reset_ok = !st.has_initial_mouse && !st.mouse_moved && st.active_tab.empty() && st.pending_tab == "expected";
+    seen_default = state.count;
+    s::gui::frame(running, [] {});
+    running = false;
+  });
+  CHECK(seen_default == 7);
+  CHECK(reset_ok);
+
+  float seen_value = 0.0f;
+  s::gui::run("run_value", 0.5f, [&](float &value, bool &running) {
+    seen_value = value;
+    s::gui::frame(running, [] {});
+    running = false;
+  });
+  CHECK_NEAR(seen_value, 0.5f, 1e-6f);
 }
 
 } // namespace
@@ -392,5 +742,6 @@ int main() {
     test_layout_and_popups(gui);
     test_controls_and_slider_nav(gui);
   }
-  return test::finish();
+  test_run_stateful();
+  return s::test::finish();
 }

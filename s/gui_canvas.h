@@ -101,7 +101,13 @@ inline void draw_square_centered(ImDrawList *draw, ImVec2 center, float size, Im
 
 // draws a filled annular-sector quad centered at center over turn interval [t0, t1]
 inline void draw_arc_quad(ImDrawList *draw, ImVec2 center, float r_in, float r_out, float t0, float t1, ImU32 color) {
-  if (!draw)
+  if (!draw || !detail::all_finite(center, r_in, r_out, t0, t1))
+    return;
+  if (r_in > r_out)
+    std::swap(r_in, r_out);
+  if (t0 > t1)
+    std::swap(t0, t1);
+  if (r_in < 0.0f || r_out <= r_in || t1 <= t0)
     return;
   constexpr float two_pi = 2.0f * std::numbers::pi_v<float>; // full turn in radians
   const float a0 = two_pi * t0;
@@ -110,21 +116,33 @@ inline void draw_arc_quad(ImDrawList *draw, ImVec2 center, float r_in, float r_o
   const ImVec2 p1{center.x + r_out * std::cos(a0), center.y - r_out * std::sin(a0)};
   const ImVec2 p2{center.x + r_out * std::cos(a1), center.y - r_out * std::sin(a1)};
   const ImVec2 p3{center.x + r_in * std::cos(a1), center.y - r_in * std::sin(a1)};
-  draw->AddQuadFilled(p0, p1, p2, p3, color);
+  // emit clockwise order in screen space (y downward) so Dear ImGui AA fringes point outward
+  draw->AddQuadFilled(p0, p3, p2, p1, color);
 }
 
 // draws a rectangular res x res packed 32-bit pixel buffer snapped to integer pixels, skipping 0 entries
 inline void draw_pixel_grid(ImDrawList *draw, ImVec2 origin, ImVec2 size, int res, std::span<const ImU32> pixels) {
-  if (!draw || res <= 0 || !std::isfinite(size.x) || !std::isfinite(size.y) || size.x <= 0.0f || size.y <= 0.0f)
+  if (!draw || res <= 0 || !detail::all_finite(origin, size) || size.x <= 0.0f || size.y <= 0.0f)
     return;
   const auto ures = static_cast<std::size_t>(res);
   if (pixels.size() / ures < ures)
     return;
-  const float cell_w = size.x / static_cast<float>(res);
-  const float cell_h = size.y / static_cast<float>(res);
+  const double ox = static_cast<double>(origin.x);
+  const double oy = static_cast<double>(origin.y);
+  const double sx = static_cast<double>(size.x);
+  const double sy = static_cast<double>(size.y);
+  const double dres = static_cast<double>(res);
+  const auto grid_x = [&](int idx) noexcept {
+    return static_cast<float>(std::floor(ox + (static_cast<double>(idx) * sx) / dres));
+  };
+  const auto grid_y = [&](int idx) noexcept {
+    return static_cast<float>(std::floor(oy + (static_cast<double>(idx) * sy) / dres));
+  };
   for (int r = 0; r < res; ++r) {
-    const float y0 = std::floor(origin.y + static_cast<float>(r) * cell_h);
-    const float y1 = std::floor(origin.y + static_cast<float>(r + 1) * cell_h);
+    const float y0 = grid_y(r);
+    const float y1 = grid_y(r + 1);
+    if (y1 <= y0)
+      continue;
     const std::size_t row_off = static_cast<std::size_t>(r) * ures;
     int c = 0;
     while (c < res) {
@@ -136,22 +154,32 @@ inline void draw_pixel_grid(ImDrawList *draw, ImVec2 origin, ImVec2 size, int re
       int c_end = c + 1;
       while (c_end < res && pixels[row_off + static_cast<std::size_t>(c_end)] == px)
         ++c_end;
-      const float x0 = std::floor(origin.x + static_cast<float>(c) * cell_w);
-      const float x1 = std::floor(origin.x + static_cast<float>(c_end) * cell_w);
-      draw->AddRectFilled(ImVec2{x0, y0}, ImVec2{x1, y1}, px);
+      const float x0 = grid_x(c);
+      const float x1 = grid_x(c_end);
+      if (x1 > x0)
+        draw->AddRectFilled(ImVec2{x0, y0}, ImVec2{x1, y1}, px);
       c = c_end;
     }
   }
 }
+
+namespace detail {
+
+// distance along unit ray (ux, uy) to exit an axis-aligned box of extents (wx, wy)
+[[nodiscard]] inline float ray_box_extent(float ux, float uy, float wx, float wy) noexcept {
+  const float dx_lim = std::abs(ux) > 1e-5f ? (wx / std::abs(ux)) : std::numeric_limits<float>::max();
+  const float dy_lim = std::abs(uy) > 1e-5f ? (wy / std::abs(uy)) : std::numeric_limits<float>::max();
+  return std::min(dx_lim, dy_lim);
+}
+
+} // namespace detail
 
 // draws a dotted directed coordinate axis from a to b stopping at the inline tip label
 inline void draw_axis_line(ImDrawList *draw, ImVec2 a, ImVec2 b, std::string_view label = {},
                            ImVec2 bounds_min = {-1e9f, -1e9f}, ImVec2 bounds_max = {1e9f, 1e9f}) {
   if (!draw)
     return;
-  if (!std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(b.x) || !std::isfinite(b.y) ||
-      !std::isfinite(bounds_min.x) || !std::isfinite(bounds_min.y) || !std::isfinite(bounds_max.x) ||
-      !std::isfinite(bounds_max.y) || bounds_min.x >= bounds_max.x || bounds_min.y >= bounds_max.y)
+  if (!detail::all_finite(a, b, bounds_min, bounds_max) || bounds_min.x >= bounds_max.x || bounds_min.y >= bounds_max.y)
     return;
   constexpr double step = 3.0;              // pixel stride between 1x1 dots (1 px dot, 2 px gap)
   constexpr std::int64_t max_dots = 100000; // safety cap bounding dot iterations on extreme segments
@@ -169,12 +197,10 @@ inline void draw_axis_line(ImDrawList *draw, ImVec2 a, ImVec2 b, std::string_vie
   if (!label.empty()) {
     const float ux_f = static_cast<float>(ux);
     const float uy_f = static_cast<float>(uy);
-    const ImVec2 box = ImGui::CalcTextSize(label.data(), label.data() + label.size());
+    const ImVec2 box = detail::text_size(label);
     const float hw = 0.5f * box.x;
     const float hh = 0.5f * box.y;
-    const float dx_lim = std::abs(ux_f) > 1e-5f ? (hw / std::abs(ux_f)) : std::numeric_limits<float>::max();
-    const float dy_lim = std::abs(uy_f) > 1e-5f ? (hh / std::abs(uy_f)) : std::numeric_limits<float>::max();
-    const float d_edge = std::min(dx_lim, dy_lim);
+    const float d_edge = detail::ray_box_extent(ux_f, uy_f, hw, hh);
     const float max_lx = std::max(bounds_min.x, bounds_max.x - box.x);
     const float max_ly = std::max(bounds_min.y, bounds_max.y - box.y);
     p0 = ImVec2{std::clamp(std::round(b.x - ux_f * d_edge - hw), bounds_min.x, max_lx),
@@ -190,7 +216,7 @@ inline void draw_axis_line(ImDrawList *draw, ImVec2 a, ImVec2 b, std::string_vie
   if (!draw->_ClipRectStack.empty()) {
     const ImVec2 cr_min = draw->GetClipRectMin();
     const ImVec2 cr_max = draw->GetClipRectMax();
-    if (std::isfinite(cr_min.x) && std::isfinite(cr_min.y) && std::isfinite(cr_max.x) && std::isfinite(cr_max.y)) {
+    if (detail::all_finite(cr_min, cr_max)) {
       dot_min_x = std::max(dot_min_x, static_cast<double>(cr_min.x));
       dot_min_y = std::max(dot_min_y, static_cast<double>(cr_min.y));
       dot_max_x = std::min(dot_max_x, static_cast<double>(cr_max.x));
@@ -221,7 +247,7 @@ inline void draw_axis_line(ImDrawList *draw, ImVec2 a, ImVec2 b, std::string_vie
     const double start_idx_d = std::floor(safe_lo / step);
     const double end_idx_d = std::floor(safe_hi / step);
     constexpr double max_idx_d = 1e18; // keeps double-to-int64 conversion strictly within range
-    if (std::isfinite(start_idx_d) && std::isfinite(end_idx_d) && start_idx_d <= max_idx_d && end_idx_d <= max_idx_d) {
+    if (detail::all_finite(start_idx_d, end_idx_d) && start_idx_d <= max_idx_d && end_idx_d <= max_idx_d) {
       const auto i_begin = static_cast<std::int64_t>(start_idx_d);
       const auto i_end = std::min(static_cast<std::int64_t>(end_idx_d), i_begin + max_dots);
       for (std::int64_t i = i_begin; i <= i_end; ++i) {
@@ -238,7 +264,7 @@ inline void draw_axis_line(ImDrawList *draw, ImVec2 a, ImVec2 b, std::string_vie
     }
   }
   if (has_box) {
-    draw->AddText(ImVec2{std::floor(p0.x), std::floor(p0.y)}, t.low_u32, label.data(), label.data() + label.size());
+    detail::add_text(draw, ImVec2{std::floor(p0.x), std::floor(p0.y)}, t.low_u32, label);
   }
 }
 
@@ -260,8 +286,8 @@ struct plot_insets {
   constexpr float axis_gap = 2.0f; // 1 px dotted axis plus 1 px clearance
   return {
       origin_uv.x <= 0.0f ? axis_gap : 0.0f,
-      y_label.empty() ? 0.0f : ImGui::CalcTextSize(y_label.data(), y_label.data() + y_label.size()).y,
-      x_label.empty() ? 0.0f : ImGui::CalcTextSize(x_label.data(), x_label.data() + x_label.size()).x,
+      y_label.empty() ? 0.0f : text_size(y_label).y,
+      x_label.empty() ? 0.0f : text_size(x_label).x,
       origin_uv.y <= 0.0f ? axis_gap : 0.0f,
   };
 }
@@ -290,7 +316,7 @@ struct plot {
 
 // computes the largest pixel-snapped (span_x x span_y) size fitting in avail
 [[nodiscard]] inline ImVec2 fit_plot(ImVec2 avail, float span_x, float span_y) noexcept {
-  if (!std::isfinite(span_x) || !std::isfinite(span_y) || span_x <= 0.0f || span_y <= 0.0f)
+  if (!detail::all_finite(span_x, span_y) || span_x <= 0.0f || span_y <= 0.0f)
     return {1.0f, 1.0f};
   const float inner_w = std::floor(detail::min_finite(avail.x, 1.0f, 1.0f));
   const float inner_h = std::floor(detail::min_finite(avail.y, 1.0f, 1.0f));
@@ -369,7 +395,7 @@ struct plot {
 
 // wraps value into [0, period)
 [[nodiscard]] inline float wrap_period(float value, float period) noexcept {
-  if (!std::isfinite(value) || !std::isfinite(period) || period <= 0.0f)
+  if (!detail::all_finite(value, period) || period <= 0.0f)
     return 0.0f;
   float r = std::fmod(value, period);
   if (r < 0.0f)
@@ -381,7 +407,7 @@ struct plot {
 
 // computes the incremental change over dt for a full cycle of duration period and extent span
 [[nodiscard]] inline float cycle_delta(float dt, float period, float span = 1.0f) noexcept {
-  const bool valid = std::isfinite(dt) && std::isfinite(period) && std::isfinite(span);
+  const bool valid = detail::all_finite(dt, period, span);
   return (valid && dt > 0.0f && period > 0.0f && span > 0.0f) ? (dt / period) * span : 0.0f;
 }
 
@@ -445,10 +471,8 @@ struct orbit_view {
       if (std::isfinite(len) && len >= 1.0f) {
         const float ux = dx / len;
         const float uy = dy / len;
-        const ImVec2 box = ImGui::CalcTextSize(label.data(), label.data() + label.size());
-        const float dx_lim = std::abs(ux) > 1e-5f ? (box.x / std::abs(ux)) : std::numeric_limits<float>::max();
-        const float dy_lim = std::abs(uy) > 1e-5f ? (box.y / std::abs(uy)) : std::numeric_limits<float>::max();
-        const float ext = std::min(dx_lim, dy_lim);
+        const ImVec2 box = detail::text_size(label);
+        const float ext = detail::ray_box_extent(ux, uy, box.x, box.y);
         end = ImVec2{p1.x + ux * ext, p1.y + uy * ext};
       }
     }

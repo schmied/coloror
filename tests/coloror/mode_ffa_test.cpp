@@ -10,7 +10,7 @@
 #include <vector>
 
 #include "coloror/mode_ffa.h"
-#include "test.h"
+#include "s/test.h"
 
 namespace {
 
@@ -209,5 +209,5 @@ void test_mode_ffa() {
 
 int main() {
   test_mode_ffa();
-  return test::finish();
+  return s::test::finish();
 }

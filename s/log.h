@@ -156,7 +156,7 @@ namespace detail {
 }
 
 // timestamps msg, mirrors errors to stderr, and appends it to the ring buffer unless paused
-inline void emit(level lvl, std::string_view msg, bool rec_paused) {
+inline void emit(level lvl, std::string_view msg) {
   const std::tm tm = local_time(std::time(nullptr));
   std::string line =
       std::format("{:02d}:{:02d}:{:02d} [{}] {}", tm.tm_hour, tm.tm_min, tm.tm_sec, level_name(lvl), msg);
@@ -166,7 +166,7 @@ inline void emit(level lvl, std::string_view msg, bool rec_paused) {
   // mirror errors to stderr even while ring buffer recording is paused
   if (lvl == level::error)
     std::cerr << line << '\n';
-  if (rec_paused)
+  if (st.paused.load(std::memory_order_relaxed))
     return;
 
   const std::size_t idx = (st.head + st.count) % ENTRY_CAPACITY;
@@ -186,10 +186,9 @@ template <typename... Args> inline void write(level lvl, std::format_string<Args
   // skip std::format on the hot path when filtered out by level or pause state
   if (lvl == level::debug && !st.debug.load(std::memory_order_relaxed))
     return;
-  const bool rec_paused = st.paused.load(std::memory_order_relaxed);
-  if (rec_paused && lvl != level::error)
+  if (st.paused.load(std::memory_order_relaxed) && lvl != level::error)
     return;
-  detail::emit(lvl, std::format(fmt, std::forward<Args>(args)...), rec_paused);
+  detail::emit(lvl, std::format(fmt, std::forward<Args>(args)...));
 }
 
 // emits a debug-level log message

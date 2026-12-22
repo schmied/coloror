@@ -6,14 +6,47 @@
 #include <cstddef>
 #include <limits>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <tuple>
 #include <vector>
 
 #include "coloror/mode_team.h"
-#include "test.h"
+#include "s/test.h"
 
 namespace {
+
+// extracts the set of grid coordinates from a span of samples
+[[nodiscard]] std::set<std::tuple<int, int, int>> coord_set(std::span<const coloror::sample> samples) {
+  std::set<std::tuple<int, int, int>> out;
+  for (const auto &p : samples)
+    out.emplace(p.coord.l, p.coord.a, p.coord.b);
+  return out;
+}
+
+// verifies samples obey the given player_order policy
+void check_player_order(std::span<const coloror::sample> samples, coloror::player_order ord) {
+  if (ord == coloror::player_order::farthest) {
+    if (samples.size() >= 2) {
+      const float d01 = coloror::delta_e(samples[0].oklab, samples[1].oklab);
+      for (std::size_t j = 1; j < samples.size(); ++j)
+        CHECK(d01 >= coloror::delta_e(samples[0].oklab, samples[j].oklab) - 1e-6f);
+    }
+    return;
+  }
+  for (std::size_t i = 1; i < samples.size(); ++i) {
+    const auto &prev = samples[i - 1].oklch;
+    const auto &curr = samples[i].oklch;
+    if (ord == coloror::player_order::lightness_asc)
+      CHECK(prev.l <= curr.l + 1e-6f);
+    else if (ord == coloror::player_order::lightness_desc)
+      CHECK(prev.l >= curr.l - 1e-6f);
+    else if (ord == coloror::player_order::chroma_asc)
+      CHECK(prev.c <= curr.c + 1e-6f);
+    else
+      CHECK(prev.c >= curr.c - 1e-6f);
+  }
+}
 
 // tests team player color selection, ordering modes, refinement metrics, achromatic fallback, and fixed players
 void test_mode_team() {
@@ -135,6 +168,46 @@ void test_mode_team() {
   const coloror::mode_team t_high_w(secs_ref, {.inter_team_ratio = 2.5f, .max_iterations = 16});
   CHECK(t_high_w.min_inter_delta_e() >= t_low_w.min_inter_delta_e() - 1e-6f);
 
+  // inter_team_ratio also takes effect during greedy construction when max_iterations == 0
+  const coloror::mode_team t_low_0(secs_ref, {.inter_team_ratio = 0.5f, .max_iterations = 0});
+  const coloror::mode_team t_high_0(secs_ref, {.inter_team_ratio = 2.5f, .max_iterations = 0});
+  CHECK(t_high_0.min_inter_delta_e() >= t_low_0.min_inter_delta_e() - 1e-6f);
+  CHECK(t_low_0[1] != t_high_0[1] || t_high_0.min_inter_delta_e() > t_low_0.min_inter_delta_e());
+
+  // full-pool sector pre-filling repels earlier non-full teams during greedy construction at max_iterations == 0
+  const coloror::grid slice_grid(
+      {.delta_e_step = 0.05f, .lightness_min = 0.70f, .lightness_max = 0.70f, .chroma_min = 0.05f});
+  const coloror::sectors secs_full(slice_grid, {{1, 0.10f}, {4, 0.50f}, {4, 0.54f}},
+                                   {.max_fill_ratio = 1.0f, .oversample_ratio = 100.0f, .achromatic_threshold = 0.0f});
+  const coloror::mode_team t_full_0(secs_full, {.inter_team_ratio = 2.5f, .max_iterations = 0});
+  CHECK(secs_full.size() == 3);
+  const auto *sec_single = secs_full.find(0);
+  const auto *tm_single = t_full_0.find(0);
+  CHECK(sec_single != nullptr && tm_single != nullptr);
+  if (sec_single && tm_single) {
+    std::vector<coloror::sample> full_samples;
+    for (int idx : {1, 2}) {
+      const auto *s = secs_full.find(idx);
+      const auto *t = t_full_0.find(idx);
+      CHECK(s != nullptr && t != nullptr);
+      if (s && t) {
+        CHECK(t->players.size() == s->samples.size());
+        full_samples.insert(full_samples.end(), t->players.begin(), t->players.end());
+      }
+    }
+    CHECK(!full_samples.empty() && sec_single->samples.size() > 1);
+    CHECK(tm_single->players.size() == 1);
+    float best_dist = 0.0f;
+    for (const auto &cand : sec_single->samples) {
+      float d = std::numeric_limits<float>::infinity();
+      for (const auto &other : full_samples)
+        d = std::min(d, coloror::delta_e(cand.oklab, other.oklab));
+      best_dist = std::max(best_dist, d);
+    }
+    const float got_dist = coloror::min_delta_e(tm_single->players, full_samples);
+    CHECK_NEAR(got_dist, best_dist, 1e-6f);
+  }
+
   // all player_order modes keep identical player sets and satisfy their sort order
   const coloror::mode_team t_farthest_a(
       secs_ref, {.inter_team_ratio = 1.25f, .max_iterations = 16, .player_order = coloror::player_order::farthest});
@@ -142,18 +215,8 @@ void test_mode_team() {
       secs_ref, {.inter_team_ratio = 1.25f, .max_iterations = 16, .player_order = coloror::player_order::farthest});
   for (std::size_t k = 0; k < t_ref_a.size(); ++k) {
     CHECK(t_farthest_a[k] == t_farthest_b[k]);
-    std::set<std::tuple<int, int, int>> set_ref;
-    std::set<std::tuple<int, int, int>> set_farthest;
-    for (const auto &p : t_ref_a[k].players)
-      set_ref.emplace(p.coord.l, p.coord.a, p.coord.b);
-    for (const auto &p : t_farthest_a[k].players)
-      set_farthest.emplace(p.coord.l, p.coord.a, p.coord.b);
-    CHECK(set_ref == set_farthest);
-    if (t_farthest_a[k].players.size() >= 2) {
-      const float d01 = coloror::delta_e(t_farthest_a[k].players[0].oklab, t_farthest_a[k].players[1].oklab);
-      for (std::size_t j = 1; j < t_farthest_a[k].players.size(); ++j)
-        CHECK(d01 >= coloror::delta_e(t_farthest_a[k].players[0].oklab, t_farthest_a[k].players[j].oklab) - 1e-6f);
-    }
+    CHECK(coord_set(t_ref_a[k].players) == coord_set(t_farthest_a[k].players));
+    check_player_order(t_farthest_a[k].players, coloror::player_order::farthest);
   }
 
   const coloror::player_order orders[] = {
@@ -165,25 +228,8 @@ void test_mode_team() {
   for (const auto ord : orders) {
     const coloror::mode_team t_ord(secs_ref, {.inter_team_ratio = 1.25f, .max_iterations = 16, .player_order = ord});
     for (std::size_t k = 0; k < t_ref_a.size(); ++k) {
-      std::set<std::tuple<int, int, int>> set_ref;
-      std::set<std::tuple<int, int, int>> set_ord;
-      for (const auto &p : t_ref_a[k].players)
-        set_ref.emplace(p.coord.l, p.coord.a, p.coord.b);
-      for (const auto &p : t_ord[k].players)
-        set_ord.emplace(p.coord.l, p.coord.a, p.coord.b);
-      CHECK(set_ref == set_ord);
-      for (std::size_t i = 1; i < t_ord[k].players.size(); ++i) {
-        const auto &prev = t_ord[k].players[i - 1].oklch;
-        const auto &curr = t_ord[k].players[i].oklch;
-        if (ord == coloror::player_order::lightness_asc)
-          CHECK(prev.l <= curr.l + 1e-6f);
-        else if (ord == coloror::player_order::lightness_desc)
-          CHECK(prev.l >= curr.l - 1e-6f);
-        else if (ord == coloror::player_order::chroma_asc)
-          CHECK(prev.c <= curr.c + 1e-6f);
-        else
-          CHECK(prev.c >= curr.c - 1e-6f);
-      }
+      CHECK(coord_set(t_ref_a[k].players) == coord_set(t_ord[k].players));
+      check_player_order(t_ord[k].players, ord);
     }
   }
 
@@ -321,34 +367,13 @@ void test_mode_team() {
       coloror::player_order::farthest,   coloror::player_order::lightness_asc, coloror::player_order::lightness_desc,
       coloror::player_order::chroma_asc, coloror::player_order::chroma_desc,
   };
-  std::set<std::tuple<int, int, int>> gray_ref_coords;
-  for (const auto &p : gray_tm.players)
-    gray_ref_coords.emplace(p.coord.l, p.coord.a, p.coord.b);
+  const auto gray_ref_coords = coord_set(gray_tm.players);
   for (const auto ord : all_orders) {
     const coloror::mode_team t_gray_ord(s6_gray, {.player_order = ord});
     const auto &gtm = t_gray_ord[t_gray_ord.size() - 1];
     CHECK(gtm.achromatic);
-    std::set<std::tuple<int, int, int>> gcoords;
-    for (const auto &p : gtm.players)
-      gcoords.emplace(p.coord.l, p.coord.a, p.coord.b);
-    CHECK(gcoords == gray_ref_coords);
-    if (ord == coloror::player_order::lightness_asc) {
-      for (std::size_t i = 1; i < gtm.players.size(); ++i)
-        CHECK(gtm.players[i - 1].oklch.l <= gtm.players[i].oklch.l + 1e-6f);
-    } else if (ord == coloror::player_order::lightness_desc) {
-      for (std::size_t i = 1; i < gtm.players.size(); ++i)
-        CHECK(gtm.players[i - 1].oklch.l >= gtm.players[i].oklch.l - 1e-6f);
-    } else if (ord == coloror::player_order::chroma_asc) {
-      for (std::size_t i = 1; i < gtm.players.size(); ++i)
-        CHECK(gtm.players[i - 1].oklch.c <= gtm.players[i].oklch.c + 1e-6f);
-    } else if (ord == coloror::player_order::chroma_desc) {
-      for (std::size_t i = 1; i < gtm.players.size(); ++i)
-        CHECK(gtm.players[i - 1].oklch.c >= gtm.players[i].oklch.c - 1e-6f);
-    } else if (gtm.players.size() >= 2) {
-      const float d01 = coloror::delta_e(gtm.players[0].oklab, gtm.players[1].oklab);
-      for (std::size_t j = 1; j < gtm.players.size(); ++j)
-        CHECK(d01 >= coloror::delta_e(gtm.players[0].oklab, gtm.players[j].oklab) - 1e-6f);
-    }
+    CHECK(coord_set(gtm.players) == gray_ref_coords);
+    check_player_order(gtm.players, ord);
   }
 
   // fixed_player support: span/initializer_list parity, pinned propagation, centroid, metrics, and farthest order
@@ -471,5 +496,5 @@ void test_mode_team() {
 
 int main() {
   test_mode_team();
-  return test::finish();
+  return s::test::finish();
 }

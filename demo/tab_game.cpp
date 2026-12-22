@@ -243,6 +243,12 @@ void sync_game_stats(const demo_state &state, game_tab_state &st) noexcept {
 // folds both coordinates of a map point into the playable map margin
 [[nodiscard]] map_point fold_point(float x, float y) noexcept { return {fold_coord(x), fold_coord(y)}; }
 
+// adds isotropic Gaussian jitter with standard deviation sigma and folds back inside map margins
+[[nodiscard]] map_point jitter_point(map_point center, float sigma, std::uint32_t &rng) noexcept {
+  const auto g = rand_gauss2(rng);
+  return fold_point(center.x + g.x * sigma, center.y + g.y * sigma);
+}
+
 // places count well-separated map hubs using a jittered ring or Mitchell's best-candidate sampling
 [[nodiscard]] std::vector<map_point> place_hubs(int count, bool outer_ring, std::uint32_t &rng) {
   std::vector<map_point> pts;
@@ -349,10 +355,8 @@ void sync_game_stats(const demo_state &state, game_tab_state &st) noexcept {
             UNIT_MARGIN + (1.0f - 2.0f * UNIT_MARGIN) * rand_unit(rng)};
 
   case game_distribution::bases: {
-    if (rand_unit(rng) >= reach) {
-      const auto g = rand_gauss2(rng);
-      return fold_point(p.base.x + g.x * spread, p.base.y + g.y * spread);
-    }
+    if (rand_unit(rng) >= reach)
+      return jitter_point(p.base, spread, rng);
     // reaching out pushes partway toward a rival base or the map interior
     map_point dest{0.5f, 0.5f};
     bool toward_rival = false;
@@ -378,15 +382,12 @@ void sync_game_stats(const demo_state &state, game_tab_state &st) noexcept {
     const float ax = p.base.x + t * (dest.x - p.base.x);
     const float ay = p.base.y + t * (dest.y - p.base.y);
     const float reach_sigma = toward_rival ? std::max(0.06f, spread) : std::max(0.08f, 1.5f * spread);
-    const auto g = rand_gauss2(rng);
-    return fold_point(ax + g.x * reach_sigma, ay + g.y * reach_sigma);
+    return jitter_point({ax, ay}, reach_sigma, rng);
   }
 
   case game_distribution::frontline: {
-    if (rand_unit(rng) >= reach) {
-      const auto g = rand_gauss2(rng);
-      return fold_point(p.base.x + g.x * (0.85f * spread), p.base.y + g.y * (0.85f * spread));
-    }
+    if (rand_unit(rng) >= reach)
+      return jitter_point(p.base, 0.85f * spread, rng);
     // blend team hub and player base so teammates advance together while keeping slight flank offsets
     const float sx = 0.65f * p.team_hub.x + 0.35f * p.base.x;
     const float sy = 0.65f * p.team_hub.y + 0.35f * p.base.y;
@@ -407,17 +408,14 @@ void sync_game_stats(const demo_state &state, game_tab_state &st) noexcept {
     const float py = fx;
     const float t = 0.65f + 0.35f * rand_unit(rng);
     const float lat = (rand_unit(rng) - 0.5f) * 0.32f;
-    const auto g = rand_gauss2(rng);
     const float ax = sx + t * dx + lat * px;
     const float ay = sy + t * dy + lat * py;
-    return fold_point(ax + g.x * (0.70f * spread), ay + g.y * (0.70f * spread));
+    return jitter_point({ax, ay}, 0.70f * spread, rng);
   }
 
   case game_distribution::hotspots: {
-    if (st.hotspots.empty() || rand_unit(rng) >= reach) {
-      const auto g = rand_gauss2(rng);
-      return fold_point(p.base.x + g.x * (0.85f * spread), p.base.y + g.y * (0.85f * spread));
-    }
+    if (st.hotspots.empty() || rand_unit(rng) >= reach)
+      return jitter_point(p.base, 0.85f * spread, rng);
     // weight objectives by inverse distance so players primarily contest nearby hotspots
     float total_w = 0.0f;
     std::array<float, 8> weights{};
@@ -436,9 +434,7 @@ void sync_game_stats(const demo_state &state, game_tab_state &st) noexcept {
         break;
       }
     }
-    const map_point hs = st.hotspots[chosen];
-    const auto g = rand_gauss2(rng);
-    return fold_point(hs.x + g.x * (0.75f * spread), hs.y + g.y * (0.75f * spread));
+    return jitter_point(st.hotspots[chosen], 0.75f * spread, rng);
   }
 
   case game_distribution::territories: {
@@ -447,8 +443,7 @@ void sync_game_stats(const demo_state &state, game_tab_state &st) noexcept {
       const float t = 0.42f + 0.36f * rand_unit(rng);
       const float mx = p.base.x + t * (p.nearest_rival.x - p.base.x);
       const float my = p.base.y + t * (p.nearest_rival.y - p.base.y);
-      const auto g = rand_gauss2(rng);
-      return fold_point(mx + g.x * (0.80f * spread), my + g.y * (0.80f * spread));
+      return jitter_point({mx, my}, 0.80f * spread, rng);
     }
     // bounded local Voronoi rejection sampling around base
     const float n_f = static_cast<float>(std::max<std::size_t>(1, st.players.size()));
@@ -475,9 +470,8 @@ void sync_game_stats(const demo_state &state, game_tab_state &st) noexcept {
         break;
       }
     }
-    const auto g = rand_gauss2(rng);
     const float jitter = found ? (0.55f * spread) : (0.35f * spread);
-    return fold_point(pt.x + g.x * jitter, pt.y + g.y * jitter);
+    return jitter_point(pt, jitter, rng);
   }
 
   case game_distribution::lanes: {
@@ -503,11 +497,9 @@ void sync_game_stats(const demo_state &state, game_tab_state &st) noexcept {
     // gently bow outer lanes to separate parallel corridors
     const float bow_sign = (li == 0) ? 1.0f : (li == 1 ? -1.0f : 0.0f);
     const float bow = bow_sign * 0.05f * std::sin(std::numbers::pi_v<float> * t);
-    const auto g = rand_gauss2(rng);
-    const float width = 0.45f * spread;
     const float ax = p.base.x + t * dx + bow * px;
     const float ay = p.base.y + t * dy + bow * py;
-    return fold_point(ax + g.x * width, ay + g.y * width);
+    return jitter_point({ax, ay}, 0.45f * spread, rng);
   }
   }
   return p.base;
@@ -611,37 +603,16 @@ void ensure_game_bg(game_tab_state &st) {
   }
 }
 
-// respawns player anchors, hotspots, and units when dirty or when the active palette revision changes
-void ensure_game_units(const demo_state &state, game_tab_state &st) {
+// populates game players and returns the number of active teams or FFA groups
+[[nodiscard]] int spawn_players(const demo_state &state, game_tab_state &st, std::uint32_t &rng) {
   const bool team_mode = (st.mode == game_mode::team);
-  const bool rev_match =
-      team_mode ? (st.cached_mode_team_rev == state.mode_team_rev) : (st.cached_mode_ffa_rev == state.mode_ffa_rev);
-  if (!st.units_dirty && rev_match)
-    return;
-
-  st.units_dirty = false;
-  st.cached_mode_team_rev = state.mode_team_rev;
-  st.cached_mode_ffa_rev = state.mode_ffa_rev;
-  st.players.clear();
-  st.hotspots.clear();
-  st.units.clear();
-
-  const int units_n = std::clamp(st.cfg.units_per_player, 1, 20);
-  const float d_lo = std::clamp(st.cfg.size_min, UNIT_SIZE_MIN, UNIT_SIZE_MAX);
-  const float d_hi = std::clamp(std::max(d_lo, st.cfg.size_max), UNIT_SIZE_MIN, UNIT_SIZE_MAX);
   const float team_spread = std::clamp(st.cfg.team_spread, 0.0f, 0.25f);
-  std::uint32_t rng = static_cast<std::uint32_t>(std::max(1, st.cfg.seed)) * 747796405u + 2891336453u;
-  if (rng == 0u)
-    rng = 1u;
-
   constexpr float golden_angle = 2.39996323f; // golden angle in radians for Vogel disk
   const bool outer_ring = (st.cfg.distribution == game_distribution::frontline);
-  int n_groups = 0;
 
   if (team_mode) {
     const auto order = chromatic_order(state.mode_team);
     const int n_teams = static_cast<int>(order.size());
-    n_groups = n_teams;
     const auto hubs = place_hubs(n_teams, outer_ring, rng);
     for (int slot = 0; slot < n_teams; ++slot) {
       const auto &t = state.mode_team[order[static_cast<std::size_t>(slot)]];
@@ -666,24 +637,28 @@ void ensure_game_units(const demo_state &state, game_tab_state &st) {
         st.players.push_back(info);
       }
     }
-  } else {
-    const int n_players = static_cast<int>(state.mode_ffa.size());
-    n_groups = n_players;
-    const auto hubs = place_hubs(n_players, outer_ring, rng);
-    st.players.reserve(static_cast<std::size_t>(n_players));
-    for (int pi = 0; pi < n_players; ++pi) {
-      game_player info{};
-      info.team_index = -1;
-      info.player_index = pi;
-      info.base = hubs[static_cast<std::size_t>(pi)];
-      info.team_hub = info.base;
-      info.achromatic = false;
-      info.sample = state.mode_ffa[static_cast<std::size_t>(pi)];
-      st.players.push_back(info);
-    }
+    return n_teams;
   }
 
-  // precompute nearest rival base and up to 3 lane targets per player
+  const int n_players = static_cast<int>(state.mode_ffa.size());
+  const auto hubs = place_hubs(n_players, outer_ring, rng);
+  st.players.reserve(static_cast<std::size_t>(n_players));
+  for (int pi = 0; pi < n_players; ++pi) {
+    game_player info{};
+    info.team_index = -1;
+    info.player_index = pi;
+    info.base = hubs[static_cast<std::size_t>(pi)];
+    info.team_hub = info.base;
+    info.achromatic = false;
+    info.sample = state.mode_ffa[static_cast<std::size_t>(pi)];
+    st.players.push_back(info);
+  }
+  return n_players;
+}
+
+// precomputes nearest rival base and up to 3 lane targets per player
+void assign_rivals_and_lanes(game_tab_state &st, int n_groups) {
+  const bool team_mode = (st.mode == game_mode::team);
   st.multi_team = team_mode && n_groups > 1;
   // candidate opposing hub sorted by distance for lane assignment
   struct rival_hub {
@@ -720,27 +695,34 @@ void ensure_game_units(const demo_state &state, game_tab_state &st) {
     p.lane_targets[static_cast<std::size_t>(lc++)] = {0.5f, 0.5f};
     p.lane_count = lc;
   }
+}
 
-  // place shared capture hotspots across the map interior
-  if (n_groups > 0) {
-    const int n_hotspots = std::clamp(n_groups, 3, 5);
-    const float hs_phase = TWO_PI * rand_unit(rng);
-    int ring_n = n_hotspots;
-    float base_rad = 0.23f;
-    if (n_hotspots >= 4) {
-      st.hotspots.push_back({0.5f + 0.10f * (rand_unit(rng) - 0.5f), 0.5f + 0.10f * (rand_unit(rng) - 0.5f)});
-      ring_n = n_hotspots - 1;
-      base_rad = 0.25f;
-    }
-    const float step = TWO_PI / static_cast<float>(ring_n);
-    for (int i = 0; i < ring_n; ++i) {
-      const float ang = hs_phase + step * static_cast<float>(i) + 0.18f * step * (rand_unit(rng) - 0.5f);
-      const float rad = base_rad + 0.05f * (rand_unit(rng) - 0.5f);
-      st.hotspots.push_back({0.5f + rad * std::cos(ang), 0.5f + rad * std::sin(ang)});
-    }
+// places shared capture hotspots across the map interior
+void place_hotspots(game_tab_state &st, int n_groups, std::uint32_t &rng) {
+  if (n_groups <= 0)
+    return;
+  const int n_hotspots = std::clamp(n_groups, 3, 5);
+  const float hs_phase = TWO_PI * rand_unit(rng);
+  int ring_n = n_hotspots;
+  float base_rad = 0.23f;
+  if (n_hotspots >= 4) {
+    st.hotspots.push_back({0.5f + 0.10f * (rand_unit(rng) - 0.5f), 0.5f + 0.10f * (rand_unit(rng) - 0.5f)});
+    ring_n = n_hotspots - 1;
+    base_rad = 0.25f;
   }
+  const float step = TWO_PI / static_cast<float>(ring_n);
+  for (int i = 0; i < ring_n; ++i) {
+    const float ang = hs_phase + step * static_cast<float>(i) + 0.18f * step * (rand_unit(rng) - 0.5f);
+    const float rad = base_rad + 0.05f * (rand_unit(rng) - 0.5f);
+    st.hotspots.push_back({0.5f + rad * std::cos(ang), 0.5f + rad * std::sin(ang)});
+  }
+}
 
-  // spawn units with initial position and first distribution-sampled waypoint
+// spawns units with initial position and first distribution-sampled waypoint
+void spawn_units(game_tab_state &st, std::uint32_t &rng) {
+  const int units_n = std::clamp(st.cfg.units_per_player, 1, 20);
+  const float d_lo = std::clamp(st.cfg.size_min, UNIT_SIZE_MIN, UNIT_SIZE_MAX);
+  const float d_hi = std::clamp(std::max(d_lo, st.cfg.size_max), UNIT_SIZE_MIN, UNIT_SIZE_MAX);
   st.units.reserve(st.players.size() * static_cast<std::size_t>(units_n));
   for (int owner = 0; owner < static_cast<int>(st.players.size()); ++owner) {
     for (int u = 0; u < units_n; ++u) {
@@ -751,6 +733,31 @@ void ensure_game_units(const demo_state &state, game_tab_state &st) {
       st.units.push_back({pos.x, pos.y, dst.x, dst.y, spd, 0.0f, diam, owner, u});
     }
   }
+}
+
+// respawns player anchors, hotspots, and units when dirty or when the active palette revision changes
+void ensure_game_units(const demo_state &state, game_tab_state &st) {
+  const bool team_mode = (st.mode == game_mode::team);
+  const bool rev_match =
+      team_mode ? (st.cached_mode_team_rev == state.mode_team_rev) : (st.cached_mode_ffa_rev == state.mode_ffa_rev);
+  if (!st.units_dirty && rev_match)
+    return;
+
+  st.units_dirty = false;
+  st.cached_mode_team_rev = state.mode_team_rev;
+  st.cached_mode_ffa_rev = state.mode_ffa_rev;
+  st.players.clear();
+  st.hotspots.clear();
+  st.units.clear();
+
+  std::uint32_t rng = static_cast<std::uint32_t>(std::max(1, st.cfg.seed)) * 747796405u + 2891336453u;
+  if (rng == 0u)
+    rng = 1u;
+
+  const int n_groups = spawn_players(state, st, rng);
+  assign_rivals_and_lanes(st, n_groups);
+  place_hotspots(st, n_groups, rng);
+  spawn_units(st, rng);
 
   st.move_rng = rng == 0u ? 1u : rng;
   st.last_pick = -1;
@@ -995,7 +1002,8 @@ void draw_game_map_tile(demo_state &state, game_tab_state &st) {
       const auto &t = state.mode_team[idx];
       if (t.players.empty())
         continue;
-      choices.push_back({t.index, t.centroid.l, coloror::srgb8_from_oklab(t.centroid), std::format("t{}", t.index)});
+      const coloror::srgb8 rgb = coloror::srgb8_from_oklab(t.centroid);
+      choices.push_back({t.index, display_lightness(t.centroid, rgb), rgb, std::format("t{}", t.index)});
     }
   } else {
     choices.reserve(state.mode_ffa.size());

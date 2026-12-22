@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: 0BSD
 
 #include <array>
+#include <cmath>
 #include <limits>
+#include <vector>
 
 #include "s/gui_canvas.h"
-#include "test.h"
+#include "s/test.h"
 
 namespace {
 
@@ -154,13 +156,47 @@ void test_canvas_and_draw_primitives(headless_canvas &gui) {
 
     // bad inputs emit zero geometry
     const int vtx_bad0 = cv.draw->VtxBuffer.Size;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
     s::gui::draw_pixel_grid(cv.draw, {0, 0}, {20, 20}, 0, px);
     s::gui::draw_pixel_grid(cv.draw, {0, 0}, {20, 20}, 3, px);
     s::gui::draw_pixel_grid(cv.draw, {0, 0}, {0, 20}, 2, px);
+    s::gui::draw_pixel_grid(cv.draw, {qnan, 0}, {20, 20}, 2, px);
+    s::gui::draw_pixel_grid(cv.draw, {0, inf}, {20, 20}, 2, px);
+    s::gui::draw_arc_quad(cv.draw, {qnan, 0}, 10.0f, 20.0f, 0.0f, 0.1f, IM_COL32(255, 0, 0, 255));
+    s::gui::draw_arc_quad(cv.draw, {0, 0}, 10.0f, inf, 0.0f, 0.1f, IM_COL32(255, 0, 0, 255));
+    s::gui::draw_arc_quad(cv.draw, {0, 0}, -1.0f, 20.0f, 0.0f, 0.1f, IM_COL32(255, 0, 0, 255));
+    s::gui::draw_arc_quad(cv.draw, {0, 0}, 10.0f, 10.0f, 0.0f, 0.1f, IM_COL32(255, 0, 0, 255));
+    s::gui::draw_arc_quad(cv.draw, {0, 0}, 10.0f, 20.0f, 0.2f, 0.2f, IM_COL32(255, 0, 0, 255));
     s::gui::draw_axis_line(cv.draw, {0, 0}, {10, 0}, "x", {10, 0}, {5, 10});
-    const float qnan = std::numeric_limits<float>::quiet_NaN();
     s::gui::draw_axis_line(cv.draw, {qnan, 0}, {10, 0}, "x");
     CHECK(cv.draw->VtxBuffer.Size == vtx_bad0);
+
+    // draw_arc_quad keeps AA fringes outside [r_in, r_out] for normal and swapped inputs
+    const auto check_arc_aa = [&](float r_in, float r_out, float t0, float t1) {
+      const ImVec2 center{200.0f, 200.0f};
+      const int vtx_arc0 = cv.draw->VtxBuffer.Size;
+      s::gui::draw_arc_quad(cv.draw, center, r_in, r_out, t0, t1, IM_COL32(255, 0, 0, 255));
+      const int vtx_arc1 = cv.draw->VtxBuffer.Size;
+      CHECK(vtx_arc1 > vtx_arc0);
+      bool has_aa_in = false;
+      bool has_aa_out = false;
+      for (int i = vtx_arc0; i < vtx_arc1; ++i) {
+        const ImDrawVert &v = cv.draw->VtxBuffer[i];
+        const float r = std::hypot(v.pos.x - center.x, v.pos.y - center.y);
+        if ((v.col & IM_COL32_A_MASK) != 0) {
+          CHECK(r > 50.0f && r < 100.0f);
+        } else {
+          if (r < 50.0f)
+            has_aa_in = true;
+          if (r > 100.0f)
+            has_aa_out = true;
+        }
+      }
+      CHECK(has_aa_in && has_aa_out);
+    };
+    check_arc_aa(50.0f, 100.0f, 0.0f, 0.1f);
+    check_arc_aa(100.0f, 50.0f, 0.1f, 0.0f);
 
     // 2x2 {red, red, 0, blue} merges top row into 1 quad and skips 0 -> 2 quads (8 verts, 12 indices)
     const int vtx_px0 = cv.draw->VtxBuffer.Size;
@@ -168,6 +204,28 @@ void test_canvas_and_draw_primitives(headless_canvas &gui) {
     s::gui::draw_pixel_grid(cv.draw, cv.origin, {20.0f, 20.0f}, 2, px);
     CHECK(cv.draw->VtxBuffer.Size - vtx_px0 == 8);
     CHECK(cv.draw->IdxBuffer.Size - idx_px0 == 12);
+
+    // size < res skips zero-area rects: 1x1 over 2x2 distinct colors at integer origin emits 1 quad
+    const std::array<ImU32, 4> distinct = {IM_COL32(255, 0, 0, 255), IM_COL32(0, 255, 0, 255), IM_COL32(0, 0, 255, 255),
+                                           IM_COL32(255, 255, 0, 255)};
+    const int vtx_small0 = cv.draw->VtxBuffer.Size;
+    const int idx_small0 = cv.draw->IdxBuffer.Size;
+    s::gui::draw_pixel_grid(cv.draw, {10.0f, 10.0f}, {1.0f, 1.0f}, 2, distinct);
+    CHECK(cv.draw->VtxBuffer.Size - vtx_small0 == 4);
+    CHECK(cv.draw->IdxBuffer.Size - idx_small0 == 6);
+
+    // multiply-before-divide avoids 1 px right/bottom shortfalls on non-power-of-2 grids
+    const std::vector<ImU32> filled_35(35u * 35u, IM_COL32(255, 0, 0, 255));
+    const int vtx_35 = cv.draw->VtxBuffer.Size;
+    s::gui::draw_pixel_grid(cv.draw, {420.0f, 100.0f}, {579.0f, 579.0f}, 35, filled_35);
+    float max_x = 0.0f;
+    float max_y = 0.0f;
+    for (int i = vtx_35; i < cv.draw->VtxBuffer.Size; ++i) {
+      max_x = std::max(max_x, cv.draw->VtxBuffer[i].pos.x);
+      max_y = std::max(max_y, cv.draw->VtxBuffer[i].pos.y);
+    }
+    CHECK(max_x == 999.0f);
+    CHECK(max_y == 679.0f);
 
     // extreme coordinates and default +/-1e9 bounds terminate immediately with bounded geometry
     const int vtx_ax0 = cv.draw->VtxBuffer.Size;
@@ -192,5 +250,5 @@ int main() {
     headless_canvas gui;
     test_canvas_and_draw_primitives(gui);
   }
-  return test::finish();
+  return s::test::finish();
 }

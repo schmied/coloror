@@ -35,7 +35,7 @@ private:
   bool _owns_instance{false};
 
   // returns process-wide flag enforcing a single active sdl2 instance
-  static std::atomic<bool> &active() noexcept {
+  [[nodiscard]] static std::atomic<bool> &active() noexcept {
     static std::atomic<bool> flag{false};
     return flag;
   }
@@ -102,6 +102,8 @@ public:
         throw std::runtime_error(std::format("SDL_CreateWindow: {}", SDL_GetError()));
 
       _renderer = SDL_CreateRenderer(_window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+      if (!_renderer)
+        _renderer = SDL_CreateRenderer(_window, -1, SDL_RENDERER_ACCELERATED);
       if (!_renderer)
         _renderer = SDL_CreateRenderer(_window, -1, SDL_RENDERER_SOFTWARE);
       if (!_renderer)

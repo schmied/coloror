@@ -125,13 +125,7 @@ public:
     for (std::size_t idx : selected)
       _players.push_back(pool[idx]);
     detail::order_players(_players, _config.player_order, score, fixed);
-
-    double min_sq = detail::min_delta_e_sq_between(_players, fixed);
-    for (std::size_t i = 0; i < _players.size(); ++i) {
-      for (std::size_t j = i + 1; j < _players.size(); ++j)
-        min_sq = std::min(min_sq, detail::delta_e_sq_d(_players[i].oklab, _players[j].oklab));
-    }
-    _min_delta_e = std::isfinite(min_sq) ? static_cast<float>(std::sqrt(min_sq)) : 0.0f;
+    _min_delta_e = detail::min_delta_e_with_fixed(_players, fixed);
   }
 
   // selects up to count new valid samples repelled from a braced list of fixed Oklab colors
@@ -163,7 +157,7 @@ public:
   [[nodiscard]] int count() const noexcept { return _count; }
   // total number of selected players
   [[nodiscard]] std::size_t player_count() const noexcept { return _players.size(); }
-  // minimum Oklab delta_e across all selected players
+  // minimum Oklab delta_e across new-new and new-fixed player pairs
   [[nodiscard]] float min_delta_e() const noexcept { return _min_delta_e; }
   // returns true if all requested player colors were selected
   [[nodiscard]] bool complete() const noexcept {

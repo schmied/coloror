@@ -32,7 +32,7 @@ void ensure_mode_ffa_matrix(const demo_state &state, mode_ffa_tab_state &st) {
   st.cached_mode_ffa_rev = state.mode_ffa_rev;
 
   const std::size_t n = state.mode_ffa.size();
-  st.delta_e_matrix.assign(n * n, 0.0f);
+  st.delta_e_matrix.assign(n * n, -1.0f);
   for (std::size_t i = 0; i < n; ++i) {
     float nearest = -1.0f;
     for (std::size_t j = 0; j < n; ++j) {
@@ -42,7 +42,7 @@ void ensure_mode_ffa_matrix(const demo_state &state, mode_ffa_tab_state &st) {
       st.delta_e_matrix[i * n + j] = de;
       nearest = nearest < 0.0f ? de : std::min(nearest, de);
     }
-    st.delta_e_matrix[i * n + i] = nearest < 0.0f ? 0.0f : nearest;
+    st.delta_e_matrix[i * n + i] = nearest;
   }
 }
 

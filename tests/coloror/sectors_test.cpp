@@ -12,7 +12,7 @@
 #include <vector>
 
 #include "coloror/sectors.h"
-#include "test.h"
+#include "s/test.h"
 
 namespace {
 
@@ -55,21 +55,19 @@ void test_types_and_neighbor_helper() {
     sec.samples.push_back(smp);
     return sec;
   };
-  const auto get_samples = [](const coloror::sector &sec) noexcept -> const auto & { return sec.samples; };
-
   std::vector<coloror::sector> items;
-  CHECK(coloror::detail::min_hue_neighbor_delta_e(items, get_samples) == 0.0f);
+  CHECK(coloror::detail::min_hue_neighbor_delta_e(items) == 0.0f);
   items.push_back(make_entry(0.2f));
-  CHECK(coloror::detail::min_hue_neighbor_delta_e(items, get_samples) == 0.0f);
+  CHECK(coloror::detail::min_hue_neighbor_delta_e(items) == 0.0f);
   items.push_back(make_entry(0.5f));
-  CHECK_NEAR(coloror::detail::min_hue_neighbor_delta_e(items, get_samples), 0.3f, 1e-6f);
+  CHECK_NEAR(coloror::detail::min_hue_neighbor_delta_e(items), 0.3f, 1e-6f);
   items.push_back(make_entry(0.6f));
-  CHECK_NEAR(coloror::detail::min_hue_neighbor_delta_e(items, get_samples), 0.1f, 1e-6f);
+  CHECK_NEAR(coloror::detail::min_hue_neighbor_delta_e(items), 0.1f, 1e-6f);
   // wrapping pair (0.6 -> 0.55 -> 0.2): shortest neighbor gap is 0.05 via last-to-first skip of empty
   items.push_back(coloror::sector{});
-  CHECK_NEAR(coloror::detail::min_hue_neighbor_delta_e(items, get_samples), 0.1f, 1e-6f);
+  CHECK_NEAR(coloror::detail::min_hue_neighbor_delta_e(items), 0.1f, 1e-6f);
   items.back() = make_entry(0.25f);
-  CHECK_NEAR(coloror::detail::min_hue_neighbor_delta_e(items, get_samples), 0.05f, 1e-6f);
+  CHECK_NEAR(coloror::detail::min_hue_neighbor_delta_e(items), 0.05f, 1e-6f);
 }
 
 // tests hue wheel partitioning, arc membership, uniqueness, pinning, achromatic fallback, and validation
@@ -370,6 +368,22 @@ void test_sectors() {
   CHECK(coloror::delta_h(split_pinned[2].hue_center(), 0.50f) < 1e-4f);
   CHECK(coloror::delta_h(split_pinned[3].hue_center(), 0.75f) < 1e-4f);
 
+  // asymmetric pin gap allocation maximizes resulting center spacing using alloc[g] + 2
+  const coloror::sectors asym_2(palette_grid, {{4, 0.0f}, {4, 0.35f}, 4, 4}, {.achromatic_threshold = 0.0f});
+  CHECK(asym_2.size() == 4);
+  CHECK(coloror::delta_h(asym_2[0].hue_center(), 0.0f) < 1e-4f);
+  CHECK(coloror::delta_h(asym_2[1].hue_center(), 0.35f) < 1e-4f);
+  CHECK(coloror::delta_h(asym_2[2].hue_center(), 0.35f + 0.65f / 3.0f) < 1e-4f);
+  CHECK(coloror::delta_h(asym_2[3].hue_center(), 0.35f + 2.0f * 0.65f / 3.0f) < 1e-4f);
+
+  const coloror::sectors asym_3(palette_grid, {{4, 0.0f}, {4, 0.26f}, 4, 4, 4}, {.achromatic_threshold = 0.0f});
+  CHECK(asym_3.size() == 5);
+  CHECK(coloror::delta_h(asym_3[0].hue_center(), 0.0f) < 1e-4f);
+  CHECK(coloror::delta_h(asym_3[1].hue_center(), 0.26f) < 1e-4f);
+  CHECK(coloror::delta_h(asym_3[2].hue_center(), 0.26f + 0.74f / 4.0f) < 1e-4f);
+  CHECK(coloror::delta_h(asym_3[3].hue_center(), 0.26f + 2.0f * 0.74f / 4.0f) < 1e-4f);
+  CHECK(coloror::delta_h(asym_3[4].hue_center(), 0.26f + 3.0f * 0.74f / 4.0f) < 1e-4f);
+
   // close pinned hues cap symmetric half-widths so centers stay exact and pools remain disjoint
   const coloror::sectors close_pinned(palette_grid, {{4, 0.10f}, {4, 0.12f}, 4}, {.achromatic_threshold = 0.0f});
   CHECK(close_pinned.size() == 3);
@@ -392,6 +406,27 @@ void test_sectors() {
   CHECK(one_unpinned_tail.find(2)->achromatic);
   CHECK(!one_unpinned_tail.find(2)->pinned);
 
+  // abutting half-open arcs at max_fill_ratio = 1.0 assign boundary rays to hue_begin with zero drops
+  const coloror::sectors abutting(palette_grid, {{4, 0.125f}, {4, 0.375f}, {4, 0.625f}, {4, 0.875f}},
+                                  {.max_fill_ratio = 1.0f, .oversample_ratio = 1000.0f, .achromatic_threshold = 0.0f});
+  std::size_t total_chromatic = 0;
+  for (const auto &s : palette_grid.samples()) {
+    if (s.valid && s.oklch.c >= coloror::ACHROMATIC_EPSILON)
+      ++total_chromatic;
+  }
+  CHECK(abutting.size() == 4);
+  CHECK(abutting.sample_count() == total_chromatic);
+  for (const auto &sec : abutting) {
+    CHECK_NEAR(sec.hue_width, 0.25f, 1e-6f);
+    bool has_begin_ray = false;
+    for (const auto &s : sec.samples) {
+      if (std::abs(s.oklch.h - sec.hue_begin) <= 1e-6f)
+        has_begin_ray = true;
+      CHECK(std::abs(s.oklch.h - sec.hue_end()) > 1e-6f);
+    }
+    CHECK(has_begin_ray);
+  }
+
   // pinned hue validation rejects duplicates (including wrapped), non-finite hues (even inactive), and negative counts
   CHECK_THROWS(std::invalid_argument, (void)coloror::sectors(palette_grid, {{4, 0.1f}, {4, 0.1f}}));
   CHECK_THROWS(std::invalid_argument, (void)coloror::sectors(palette_grid, {{4, 0.1f}, {4, 1.1f}}));
@@ -407,5 +442,5 @@ void test_sectors() {
 int main() {
   test_types_and_neighbor_helper();
   test_sectors();
-  return test::finish();
+  return s::test::finish();
 }

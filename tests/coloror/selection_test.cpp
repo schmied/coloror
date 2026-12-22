@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Michael Schmiedgen
 // SPDX-License-Identifier: 0BSD
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <vector>
 
 #include "coloror/selection.h"
-#include "test.h"
+#include "s/test.h"
 
 namespace {
 
@@ -20,7 +21,7 @@ coloror::sample make_sample(float l, float a, float b) {
   return s;
 }
 
-// tests player_order and oklab validity helpers
+// tests player_order and Oklab validity helpers
 void test_validation_helpers() {
   CHECK(coloror::detail::valid_player_order(coloror::player_order::farthest));
   CHECK(coloror::detail::valid_player_order(coloror::player_order::lightness_asc));
@@ -239,5 +240,5 @@ int main() {
   test_select_farthest();
   test_swap_pass();
   test_order_players();
-  return test::finish();
+  return s::test::finish();
 }

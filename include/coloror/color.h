@@ -89,6 +89,11 @@ namespace detail {
   return w;
 }
 
+// returns true if every floating-point argument is finite
+template <typename... Ts> [[nodiscard]] inline bool all_finite(Ts... values) noexcept {
+  return (std::isfinite(values) && ...);
+}
+
 } // namespace detail
 
 // wraps hue in turns into [0, 1)
@@ -103,15 +108,17 @@ namespace detail {
   return static_cast<float>(std::min(d, 1.0 - d));
 }
 
-// returns true if hue h lies inside circular arc [begin, begin + width] in turns
+// returns true if hue h lies inside half-open circular arc [begin, begin + width) in turns (all hues when width >= 1)
 [[nodiscard]] inline bool hue_in_arc(float h, float begin, float width) noexcept {
-  if (!std::isfinite(h) || !std::isfinite(begin) || !std::isfinite(width) || width < 0.0f)
+  if (!detail::all_finite(h, begin, width) || width <= 0.0f)
     return false;
   if (width >= 1.0f)
     return true;
-  // modular difference handles arcs wrapping past 1.0 without splitting intervals
-  const double d = detail::wrap_unit(static_cast<double>(h) - static_cast<double>(begin));
-  return d <= static_cast<double>(width);
+  // wrap h and begin separately so tiny negative differences cannot round to 1.0 and wrap to 0.0
+  const double wh = detail::wrap_unit(h);
+  const double wb = detail::wrap_unit(begin);
+  const double d = wh >= wb ? (wh - wb) : ((1.0 - wb) + wh);
+  return d < static_cast<double>(width);
 }
 
 //////////////////////////////////////////////////////////// sRGB transfer and gamut

@@ -90,7 +90,7 @@ if(NOT EMSCRIPTEN)
 
   function(coloror_add_test name source)
     add_executable(${name} ${source})
-    target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     coloror_enable_warnings(${name})
     add_test(NAME ${name} COMMAND ${name})
   endfunction()
@@ -104,21 +104,15 @@ if(NOT EMSCRIPTEN)
   target_link_libraries(coloror_test PRIVATE coloror_lib)
 
   coloror_add_test(s_log_test tests/s/log_test.cpp)
-  target_include_directories(s_log_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
   if(COLOROR_BUILD_DEMO)
     coloror_add_test(s_sdl2_test tests/s/sdl2_test.cpp)
-    target_include_directories(s_sdl2_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(s_sdl2_test PRIVATE SDL2::SDL2)
 
-    coloror_add_test(s_ig_test tests/s/ig_test.cpp)
-    target_link_libraries(s_ig_test PRIVATE s_lib)
-
-    coloror_add_test(s_gui_test tests/s/gui_test.cpp)
-    target_link_libraries(s_gui_test PRIVATE s_lib)
-
-    coloror_add_test(s_gui_canvas_test tests/s/gui_canvas_test.cpp)
-    target_link_libraries(s_gui_canvas_test PRIVATE s_lib)
+    foreach(name IN ITEMS ig gui gui_canvas)
+      coloror_add_test(s_${name}_test tests/s/${name}_test.cpp)
+      target_link_libraries(s_${name}_test PRIVATE s_lib)
+    endforeach()
 
     set_tests_properties(s_sdl2_test s_ig_test s_gui_test s_gui_canvas_test PROPERTIES
       ENVIRONMENT "SDL_VIDEODRIVER=dummy"

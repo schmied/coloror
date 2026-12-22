@@ -34,9 +34,9 @@ struct grid_tab_state {
   float slice_h{0.08f};                                  // selected grid hue slab turn
   float phase_l{0.5f};                                   // ping-pong phase in [0, 2) for lightness_slice
   float phase_c{0.12f / coloror::SRGB_OKLAB_CHROMA_MAX}; // ping-pong phase in [0, 2) for chroma_slice
-  bool hold_l{false};                                    // pauses lightness_slice animation while hovered or dragged
-  bool hold_c{false};                                    // pauses chroma_slice animation while hovered or dragged
-  bool hold_h{false};                                    // pauses hue_slice animation while hovered or dragged
+  bool hold_l{false};                                    // pauses lightness_slice animation while hovered or edited
+  bool hold_c{false};                                    // pauses chroma_slice animation while hovered or edited
+  bool hold_h{false};                                    // pauses hue_slice animation while hovered or edited
   s::gui::orbit_3d orbit{};                              // 3D grid view orbit camera state
   slice_profile l_profile{};                             // per-lightness-slice sample histogram
   slice_profile c_profile{};                             // per-chroma-bin sample histogram
@@ -51,8 +51,6 @@ void ensure_grid_profile(const demo_state &state, grid_tab_state &st) {
   st.cached_grid_rev = state.grid_rev;
 
   const int ls = state.grid.lightness_size();
-  const int as = state.grid.a_size();
-  const int bs = state.grid.b_size();
   const auto reset_profile = [](slice_profile &p, std::size_t n) {
     p.gamut.assign(n, 0);
     p.valid.assign(n, 0);
@@ -75,24 +73,18 @@ void ensure_grid_profile(const demo_state &state, grid_tab_state &st) {
       ++p.valid[idx];
   };
 
-  for (int l = 0; l < ls; ++l) {
-    const auto ul = static_cast<std::size_t>(l);
-    for (int b = 0; b < bs; ++b) {
-      for (int a = 0; a < as; ++a) {
-        const auto &s = state.grid(l, a, b);
-        if (!s.in_srgb_gamut)
-          continue;
-        accum(st.l_profile, ul, s);
-        const std::size_t cb = static_cast<std::size_t>(
-            std::clamp(static_cast<int>((s.oklch.c / coloror::SRGB_OKLAB_CHROMA_MAX) * static_cast<float>(CHROMA_BINS)),
-                       0, CHROMA_BINS - 1));
-        accum(st.c_profile, cb, s);
-        if (s.oklch.c >= coloror::ACHROMATIC_EPSILON) {
-          const std::size_t hb = static_cast<std::size_t>(std::clamp(
-              static_cast<int>(coloror::wrap_hue(s.oklch.h) * static_cast<float>(HUE_BINS)), 0, HUE_BINS - 1));
-          accum(st.h_profile, hb, s);
-        }
-      }
+  for (const auto &s : state.grid.samples()) {
+    if (!s.in_srgb_gamut)
+      continue;
+    accum(st.l_profile, static_cast<std::size_t>(s.coord.l), s);
+    const std::size_t cb = static_cast<std::size_t>(
+        std::clamp(static_cast<int>((s.oklch.c / coloror::SRGB_OKLAB_CHROMA_MAX) * static_cast<float>(CHROMA_BINS)), 0,
+                   CHROMA_BINS - 1));
+    accum(st.c_profile, cb, s);
+    if (s.oklch.c >= coloror::ACHROMATIC_EPSILON) {
+      const std::size_t hb = static_cast<std::size_t>(
+          std::clamp(static_cast<int>(coloror::wrap_hue(s.oklch.h) * static_cast<float>(HUE_BINS)), 0, HUE_BINS - 1));
+      accum(st.h_profile, hb, s);
     }
   }
 }
@@ -101,18 +93,9 @@ void ensure_grid_profile(const demo_state &state, grid_tab_state &st) {
 
 // visits every in-gamut grid sample visible under the current show_filtered toggle
 void for_each_visible_grid_sample(const demo_state &state, auto &&fn) {
-  const auto &g = state.grid;
-  const int ls = g.lightness_size();
-  const int as = g.a_size();
-  const int bs = g.b_size();
-  for (int l = 0; l < ls; ++l) {
-    for (int b = 0; b < bs; ++b) {
-      for (int a = 0; a < as; ++a) {
-        const auto &s = g(l, a, b);
-        if (s.in_srgb_gamut && (s.valid || state.app_cfg.show_filtered))
-          fn(s);
-      }
-    }
+  for (const auto &s : state.grid.samples()) {
+    if (s.in_srgb_gamut && (s.valid || state.app_cfg.show_filtered))
+      fn(s);
   }
 }
 
@@ -369,7 +352,7 @@ void draw_grid_tab(demo_state &state) {
           s::gui::number("b_size", s::gui::fmt_int(state.grid.b_size(), 2));
           s::gui::number("valid_count", s::gui::fmt_int(state.grid.valid_count(), 5));
           s::gui::number("in_srgb_gamut_count", s::gui::fmt_int(state.grid.in_srgb_gamut_count(), 5));
-          s::gui::number("sample_count", s::gui::fmt_int(state.grid.size(), 5));
+          s::gui::number("size", s::gui::fmt_int(state.grid.size(), 5));
           s::gui::number("delta_e_step", s::gui::fmt_float(state.grid.config().delta_e_step, 1, 3));
           s::gui::number("max_quant_delta_e", s::gui::fmt_float(state.grid.max_quant_delta_e(), 1, 5));
         });
@@ -386,7 +369,7 @@ void draw_grid_tab(demo_state &state) {
           });
           if (changed)
             st.phase_l = max_l > 0 ? static_cast<float>(st.slice_l) / static_cast<float>(max_l) : 0.0f;
-          st.hold_l |= ImGui::IsItemActive() || ImGui::IsItemHovered();
+          st.hold_l |= s::gui::active() || s::gui::hovered();
           ImGui::EndDisabled();
           st.hold_l |= draw_slice_profile_charts(
               state, st.l_profile, st.slice_l, "##grid_l_samples", "##grid_l_quant", "l", "lightness_slice",
@@ -403,7 +386,7 @@ void draw_grid_tab(demo_state &state) {
         s::gui::tile("chroma_slice", [&] {
           if (s::gui::slider("chroma", st.slice_c, 0.0f, coloror::SRGB_OKLAB_CHROMA_MAX, "%.3f"))
             st.phase_c = st.slice_c / coloror::SRGB_OKLAB_CHROMA_MAX;
-          st.hold_c |= ImGui::IsItemActive() || ImGui::IsItemHovered();
+          st.hold_c |= s::gui::active() || s::gui::hovered();
           const int sel_c = std::clamp(
               static_cast<int>((st.slice_c / coloror::SRGB_OKLAB_CHROMA_MAX) * static_cast<float>(CHROMA_BINS)), 0,
               CHROMA_BINS - 1);
@@ -426,7 +409,7 @@ void draw_grid_tab(demo_state &state) {
 
         s::gui::tile("hue_slice", [&] {
           draw_hue_slider("hue", st.slice_h);
-          st.hold_h |= ImGui::IsItemActive() || ImGui::IsItemHovered();
+          st.hold_h |= s::gui::active() || s::gui::hovered();
           const int sel_h = std::clamp(static_cast<int>(coloror::wrap_hue(st.slice_h) * static_cast<float>(HUE_BINS)),
                                        0, HUE_BINS - 1);
           st.hold_h |= draw_slice_profile_charts(

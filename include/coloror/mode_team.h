@@ -40,8 +40,8 @@ struct fixed_player {
 
 // single team hue arc and its selected maximin player colors
 struct team : hue_arc {
-  float min_intra_delta_e{0.0f}; // min Oklab delta_e among team players
-  oklab centroid{};              // mean Oklab color of team players
+  float min_intra_delta_e{0.0f}; // min Oklab delta_e across new-new and new-fixed team pairs
+  oklab centroid{};              // mean Oklab color of selected and matching fixed team players
   std::vector<sample> players;   // selected player color samples (valid false if achromatic and chroma_min > 0)
 
   // returns true if this team received all requested player colors
@@ -134,43 +134,61 @@ public:
     std::vector<std::vector<std::size_t>> selected(n);
     std::vector<std::vector<std::uint8_t>> selected_mask(n);
 
-    // step 1: greedy maximin construction within each sector
-    for (std::size_t k = 0; k < n; ++k) {
-      const auto &sec = secs[k];
-      const std::size_t m = sec.samples.size();
-      const std::size_t target = std::min(static_cast<std::size_t>(sec.count), m);
-      selected_mask[k].assign(m, 0);
-      if (target == 0)
-        continue;
+    // visits every fixed and other-team selected obstacle for team k with its squared distance scale
+    const auto for_each_constraint = [&](std::size_t k, auto &&fn) {
+      for (const auto &f : fixed_for_team[k])
+        fn(f, 1.0);
+      for (const auto &f : fixed_other)
+        fn(f, inv_w_sq);
+      for (std::size_t other_k = 0; other_k < n; ++other_k) {
+        if (other_k == k)
+          continue;
+        for (const auto &f : fixed_for_team[other_k])
+          fn(f, inv_w_sq);
+        const auto &samples_other = secs[other_k].samples;
+        for (std::size_t idx_o : selected[other_k])
+          fn(samples_other[idx_o].oklab, inv_w_sq);
+      }
+    };
 
-      if (target == m) {
+    // step 1: greedy maximin construction across sectors respecting inter_team_ratio
+    for (std::size_t k = 0; k < n; ++k) {
+      const std::size_t m = secs[k].samples.size();
+      const std::size_t target = std::min(static_cast<std::size_t>(secs[k].count), m);
+      selected_mask[k].assign(m, 0);
+      if (target > 0 && target == m) {
         selected[k].reserve(m);
         for (std::size_t c = 0; c < m; ++c) {
           selected[k].push_back(c);
           selected_mask[k][c] = 1;
         }
+      }
+    }
+
+    for (std::size_t k = 0; k < n; ++k) {
+      const auto &sec = secs[k];
+      const std::size_t m = sec.samples.size();
+      const std::size_t target = std::min(static_cast<std::size_t>(sec.count), m);
+      if (target == 0 || target == m)
         continue;
+
+      bool has_constraints = !fixed.empty();
+      if (!has_constraints) {
+        for (std::size_t other_k = 0; other_k < n; ++other_k) {
+          if (other_k != k && !selected[other_k].empty()) {
+            has_constraints = true;
+            break;
+          }
+        }
       }
 
       std::vector<double> init_min_sq;
-      if (!fixed.empty()) {
+      if (has_constraints) {
         init_min_sq.assign(m, inf);
-        for (const auto &f : fixed_for_team[k]) {
+        for_each_constraint(k, [&](const oklab &obs, double scale_sq) {
           for (std::size_t c = 0; c < m; ++c)
-            init_min_sq[c] = std::min(init_min_sq[c], detail::delta_e_sq_d(sec.samples[c].oklab, f));
-        }
-        for (std::size_t other_k = 0; other_k < n; ++other_k) {
-          if (other_k == k)
-            continue;
-          for (const auto &f : fixed_for_team[other_k]) {
-            for (std::size_t c = 0; c < m; ++c)
-              init_min_sq[c] = std::min(init_min_sq[c], detail::delta_e_sq_d(sec.samples[c].oklab, f) * inv_w_sq);
-          }
-        }
-        for (const auto &f : fixed_other) {
-          for (std::size_t c = 0; c < m; ++c)
-            init_min_sq[c] = std::min(init_min_sq[c], detail::delta_e_sq_d(sec.samples[c].oklab, f) * inv_w_sq);
-        }
+            init_min_sq[c] = std::min(init_min_sq[c], detail::delta_e_sq_d(sec.samples[c].oklab, obs) * scale_sq);
+        });
       }
 
       selected[k] = detail::select_farthest(
@@ -193,32 +211,11 @@ public:
         // precompute smallest two fixed and inter-team distances per candidate while other teams stay fixed
         std::vector<double> inter_m1(m, inf);
         std::vector<double> inter_m2(m, inf);
-        for (const auto &f : fixed_for_team[k]) {
+        for_each_constraint(k, [&](const oklab &obs, double scale_sq) {
           for (std::size_t c = 0; c < m; ++c)
-            detail::push_smallest_two(detail::delta_e_sq_d(samples_k[c].oklab, f), inter_m1[c], inter_m2[c]);
-        }
-        for (const auto &f : fixed_other) {
-          for (std::size_t c = 0; c < m; ++c)
-            detail::push_smallest_two(detail::delta_e_sq_d(samples_k[c].oklab, f) * inv_w_sq, inter_m1[c], inter_m2[c]);
-        }
-        for (std::size_t other_k = 0; other_k < n; ++other_k) {
-          if (other_k == k)
-            continue;
-          for (const auto &f : fixed_for_team[other_k]) {
-            for (std::size_t c = 0; c < m; ++c) {
-              const double d_sq = detail::delta_e_sq_d(samples_k[c].oklab, f) * inv_w_sq;
-              detail::push_smallest_two(d_sq, inter_m1[c], inter_m2[c]);
-            }
-          }
-          const auto &samples_other = secs[other_k].samples;
-          for (std::size_t idx_o : selected[other_k]) {
-            const oklab lab_o = samples_other[idx_o].oklab;
-            for (std::size_t c = 0; c < m; ++c) {
-              const double d_sq = detail::delta_e_sq_d(samples_k[c].oklab, lab_o) * inv_w_sq;
-              detail::push_smallest_two(d_sq, inter_m1[c], inter_m2[c]);
-            }
-          }
-        }
+            detail::push_smallest_two(detail::delta_e_sq_d(samples_k[c].oklab, obs) * scale_sq, inter_m1[c],
+                                      inter_m2[c]);
+        });
 
         if (detail::swap_pass(samples_k, selected[k], selected_mask[k], inter_m1, inter_m2,
                               [&sec](const sample &s) { return score_for(s, sec); }))
@@ -260,12 +257,7 @@ public:
                       static_cast<float>(sum_b * inv_n)};
       }
 
-      double intra_sq = detail::min_delta_e_sq_between(t.players, fixed_for_team[k]);
-      for (std::size_t i = 0; i < t.players.size(); ++i) {
-        for (std::size_t j = i + 1; j < t.players.size(); ++j)
-          intra_sq = std::min(intra_sq, detail::delta_e_sq_d(t.players[i].oklab, t.players[j].oklab));
-      }
-      t.min_intra_delta_e = std::isfinite(intra_sq) ? static_cast<float>(std::sqrt(intra_sq)) : 0.0f;
+      t.min_intra_delta_e = detail::min_delta_e_with_fixed(t.players, fixed_for_team[k]);
       _player_count += t.players.size();
       if (!t.complete())
         _complete = false;
@@ -286,12 +278,8 @@ public:
         if (i == j)
           continue;
         min_inter_sq = std::min(min_inter_sq, detail::min_delta_e_sq_between(_teams[i].players, fixed_for_team[j]));
-        if (j > i) {
-          for (const auto &p : _teams[i].players) {
-            for (const auto &q : _teams[j].players)
-              min_inter_sq = std::min(min_inter_sq, detail::delta_e_sq_d(p.oklab, q.oklab));
-          }
-        }
+        if (j > i)
+          min_inter_sq = std::min(min_inter_sq, detail::min_sample_delta_e_sq(_teams[i].players, _teams[j].players));
       }
     }
     const float min_inter = std::isfinite(min_inter_sq) ? static_cast<float>(std::sqrt(min_inter_sq)) : inf_f;
@@ -305,10 +293,8 @@ public:
       const std::size_t pair_count = (chrom_n == 2) ? 1 : chrom_n;
       for (std::size_t i = 0; i < pair_count; ++i) {
         const std::size_t j = (i + 1) % chrom_n;
-        for (const auto &p : _teams[i].players) {
-          for (const auto &q : _teams[j].players)
-            min_neighbor_sq = std::min(min_neighbor_sq, detail::delta_e_sq_d(p.oklab, q.oklab));
-        }
+        min_neighbor_sq =
+            std::min(min_neighbor_sq, detail::min_sample_delta_e_sq(_teams[i].players, _teams[j].players));
         min_neighbor_sq =
             std::min(min_neighbor_sq, detail::min_delta_e_sq_between(_teams[i].players, fixed_for_team[j]));
         min_neighbor_sq =
@@ -350,13 +336,13 @@ public:
   [[nodiscard]] std::size_t size() const noexcept { return _teams.size(); }
   // returns true if there are no active teams
   [[nodiscard]] bool empty() const noexcept { return _teams.empty(); }
-  // minimum Oklab delta_e between players of the same team across all teams
+  // minimum Oklab delta_e across same-team new-new and new-fixed player pairs
   [[nodiscard]] float min_intra_delta_e() const noexcept { return _min_intra_delta_e; }
-  // minimum Oklab delta_e between players of any two different teams
+  // minimum Oklab delta_e across cross-team new-new and new-fixed player pairs
   [[nodiscard]] float min_inter_delta_e() const noexcept { return _min_inter_delta_e; }
-  // minimum Oklab delta_e between players of hue-neighboring teams
+  // minimum Oklab delta_e across hue-neighboring new-new and new-fixed player pairs
   [[nodiscard]] float min_hue_neighbor_delta_e() const noexcept { return _min_hue_neighbor_delta_e; }
-  // minimum Oklab delta_e across all selected players (min of intra and inter)
+  // minimum Oklab delta_e across all new-new and new-fixed player pairs (min of intra and inter)
   [[nodiscard]] float min_delta_e() const noexcept { return _min_delta_e; }
   // total number of selected players across all teams
   [[nodiscard]] std::size_t player_count() const noexcept { return _player_count; }

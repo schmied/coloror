@@ -4,7 +4,7 @@
 #include <stdexcept>
 
 #include "s/ig.h"
-#include "test.h"
+#include "s/test.h"
 
 namespace {
 
@@ -15,6 +15,7 @@ void test_lifecycle_and_singleton() {
     s::ig gui_ctx(sdl);
     CHECK(ImGui::GetCurrentContext() != nullptr);
     CHECK((ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_NavEnableKeyboard) != 0);
+    CHECK(ImGui::GetIO().IniFilename == nullptr);
     CHECK_THROWS(std::logic_error, (void)s::ig(sdl));
   }
   CHECK(ImGui::GetCurrentContext() == nullptr);
@@ -54,5 +55,5 @@ int main() {
   SDL_SetHint(SDL_HINT_VIDEODRIVER, "dummy");
   test_lifecycle_and_singleton();
   test_frame_loop();
-  return test::finish();
+  return s::test::finish();
 }

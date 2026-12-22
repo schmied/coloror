@@ -51,9 +51,8 @@ void draw_app(demo::demo_state &state, bool &running) {
 
 int main() {
   try {
-    demo::demo_state state{};
     s::gui::select_tab("mode_team");
-    s::gui::run("coloror", [&](bool &running) {
+    s::gui::run<demo::demo_state>("coloror", [](demo::demo_state &state, bool &running) {
       demo::update_state(state);
       draw_app(state, running);
     });

@@ -6,13 +6,11 @@
 
 #include <algorithm>
 #include <cmath>
-#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
 #include <optional>
-#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -59,7 +57,7 @@ struct hue_arc {
   // center hue of this arc in turns [0, 1)
   [[nodiscard]] float hue_center() const noexcept { return wrap_hue(hue_begin + 0.5f * hue_width); }
 
-  // end hue of this arc in turns [0, 1)
+  // exclusive end hue of this arc in turns [0, 1)
   [[nodiscard]] float hue_end() const noexcept { return wrap_hue(hue_begin + hue_width); }
 
   bool operator==(const hue_arc &) const = default;
@@ -74,10 +72,8 @@ struct sector : hue_arc {
 
 namespace detail {
 
-// minimum Oklab delta_e between hue-adjacent circular entries (checks a 2-entry pair once)
-template <std::ranges::random_access_range Range, typename SamplesFn>
-  requires std::ranges::sized_range<Range> && std::invocable<SamplesFn &, const std::ranges::range_value_t<Range> &>
-[[nodiscard]] inline float min_hue_neighbor_delta_e(const Range &items, SamplesFn &&samples_of) noexcept {
+// minimum Oklab delta_e between hue-adjacent circular sectors (checks a 2-sector pair once)
+[[nodiscard]] inline float min_hue_neighbor_delta_e(std::span<const sector> items) noexcept {
   const std::size_t n = items.size();
   if (n < 2)
     return 0.0f;
@@ -85,11 +81,9 @@ template <std::ranges::random_access_range Range, typename SamplesFn>
   float min_de = std::numeric_limits<float>::infinity();
   for (std::size_t i = 0; i < pair_count; ++i) {
     const std::size_t j = (i + 1) % n;
-    const auto a = std::span<const sample>{samples_of(items[i])};
-    const auto b = std::span<const sample>{samples_of(items[j])};
-    if (a.empty() || b.empty())
+    if (items[i].samples.empty() || items[j].samples.empty())
       continue;
-    min_de = std::min(min_de, min_delta_e(a, b));
+    min_de = std::min(min_de, min_delta_e(items[i].samples, items[j].samples));
   }
   return std::isfinite(min_de) ? min_de : 0.0f;
 }
@@ -145,29 +139,29 @@ private:
     });
   }
 
-  // counts sorted hues matching hue_in_arc(h, begin, width) in O(log N)
+  // counts sorted hues in [0, 1) matching hue_in_arc(h, begin, width) in O(log N)
   [[nodiscard]] static std::size_t count_arc(const std::vector<float> &sorted_hues, float begin, float width) noexcept {
-    if (sorted_hues.empty() || width < 0.0f)
+    if (sorted_hues.empty() || width <= 0.0f)
       return 0;
     if (width >= 1.0f)
       return sorted_hues.size();
     const float b = wrap_hue(begin);
     const double end = static_cast<double>(b) + static_cast<double>(width);
-    const auto upper_d = [](auto first, auto last, double value) noexcept {
-      return std::upper_bound(first, last, value,
-                              [](double v, float h) noexcept { return v < static_cast<double>(h); });
+    const auto lower_d = [](auto first, auto last, double value) noexcept {
+      return std::lower_bound(first, last, value,
+                              [](float h, double v) noexcept { return static_cast<double>(h) < v; });
     };
     const auto lo = std::lower_bound(sorted_hues.begin(), sorted_hues.end(), b);
     if (end < 1.0) {
-      const auto hi = upper_d(lo, sorted_hues.end(), end);
+      const auto hi = lower_d(lo, sorted_hues.end(), end);
       return static_cast<std::size_t>(hi - lo);
     }
-    // split arcs wrapping past 1.0 into [b, 1.0) and [0.0, end - 1.0]
-    const auto hi = upper_d(sorted_hues.begin(), lo, end - 1.0);
+    // split arcs wrapping past 1.0 into [b, 1.0) and [0.0, end - 1.0)
+    const auto hi = lower_d(sorted_hues.begin(), lo, end - 1.0);
     return static_cast<std::size_t>((sorted_hues.end() - lo) + (hi - sorted_hues.begin()));
   }
 
-  // tightens arc [begin, begin + width] symmetrically around its center while meeting sample and column targets
+  // tightens arc [begin, begin + width) symmetrically around its center while meeting sample and column targets
   static void tighten_arc(const std::vector<float> &sorted_hues, const std::vector<float> &sorted_col_hues, int count,
                           double oversample, double &begin, double &width) noexcept {
     const double raw_target = std::ceil(static_cast<double>(count) * oversample);
@@ -197,6 +191,49 @@ private:
     }
   }
 
+  // sorts slot indices by descending sample capacity, breaking ties by ascending slot index
+  static void sort_slots_by_cap(std::vector<std::size_t> &slots, const std::vector<std::size_t> &caps) {
+    std::ranges::sort(slots, [&](std::size_t lhs, std::size_t rhs) {
+      if (caps[lhs] != caps[rhs])
+        return caps[lhs] > caps[rhs];
+      return lhs < rhs;
+    });
+  }
+
+  // computes angular gaps between consecutive arcs around the wheel
+  static void compute_gaps(placement &cur) noexcept {
+    const std::size_t n_sectors = cur.begin.size();
+    for (std::size_t s = 0; s < n_sectors; ++s) {
+      const double next_begin = (s + 1 < n_sectors) ? cur.begin[s + 1] : (cur.begin[0] + 1.0);
+      cur.gap[s] = std::max(0.0, next_begin - (cur.begin[s] + cur.width[s]));
+    }
+  }
+
+  // populates rotation ranking metrics from tightened arcs and computed gaps
+  static void score_placement(placement &cur, const std::vector<float> &sorted_hues,
+                              const std::vector<float> &sorted_col_hues, double oversample) noexcept {
+    const std::size_t n_sectors = cur.begin.size();
+    double min_ratio = oversample;
+    double min_col_ratio = 1.0;
+    double min_gap = 1.0;
+    std::size_t total_count = 0;
+    for (std::size_t s = 0; s < n_sectors; ++s) {
+      min_gap = std::min(min_gap, cur.gap[s]);
+      const float b = detail::wrap_unit_f(cur.begin[s]);
+      const float w = static_cast<float>(cur.width[s]);
+      const std::size_t cnt = count_arc(sorted_hues, b, w);
+      const std::size_t col_cnt = count_arc(sorted_col_hues, b, w);
+      total_count += cnt;
+      const double req = static_cast<double>(cur.slot_entry[s].count);
+      min_ratio = std::min(min_ratio, std::min(oversample, static_cast<double>(cnt) / req));
+      min_col_ratio = std::min(min_col_ratio, std::min(1.0, static_cast<double>(col_cnt) / req));
+    }
+    cur.min_ratio = min_ratio;
+    cur.min_col_ratio = min_col_ratio;
+    cur.min_gap = min_gap;
+    cur.total_count = total_count;
+  }
+
   // lays out active entries around the wheel starting at rot and tightens arcs to sample and column targets
   [[nodiscard]] static placement evaluate_rotation(const std::vector<float> &sorted_hues,
                                                    const std::vector<float> &sorted_col_hues,
@@ -222,11 +259,7 @@ private:
     std::vector<std::size_t> slots(n_sectors);
     for (std::size_t s = 0; s < n_sectors; ++s)
       slots[s] = s;
-    std::ranges::sort(slots, [&](std::size_t lhs, std::size_t rhs) {
-      if (caps[lhs] != caps[rhs])
-        return caps[lhs] > caps[rhs];
-      return lhs < rhs;
-    });
+    sort_slots_by_cap(slots, caps);
 
     for (std::size_t k = 0; k < slots.size(); ++k)
       cur.slot_entry[slots[k]] = active[entry_order[k]];
@@ -246,28 +279,8 @@ private:
     for (std::size_t s = 0; s < n_sectors; ++s)
       tighten_arc(sorted_hues, sorted_col_hues, cur.slot_entry[s].count, oversample, cur.begin[s], cur.width[s]);
 
-    double min_ratio = oversample;
-    double min_col_ratio = 1.0;
-    double min_gap = 1.0;
-    std::size_t total_count = 0;
-    for (std::size_t s = 0; s < n_sectors; ++s) {
-      const double next_begin = (s + 1 < n_sectors) ? cur.begin[s + 1] : (cur.begin[0] + 1.0);
-      cur.gap[s] = std::max(0.0, next_begin - (cur.begin[s] + cur.width[s]));
-      min_gap = std::min(min_gap, cur.gap[s]);
-      const float b = detail::wrap_unit_f(cur.begin[s]);
-      const float w = static_cast<float>(cur.width[s]);
-      const std::size_t cnt = count_arc(sorted_hues, b, w);
-      const std::size_t col_cnt = count_arc(sorted_col_hues, b, w);
-      total_count += cnt;
-      const double req = static_cast<double>(cur.slot_entry[s].count);
-      min_ratio = std::min(min_ratio, std::min(oversample, static_cast<double>(cnt) / req));
-      min_col_ratio = std::min(min_col_ratio, std::min(1.0, static_cast<double>(col_cnt) / req));
-    }
-
-    cur.min_ratio = min_ratio;
-    cur.min_col_ratio = min_col_ratio;
-    cur.min_gap = min_gap;
-    cur.total_count = total_count;
+    compute_gaps(cur);
+    score_placement(cur, sorted_hues, sorted_col_hues, oversample);
     return cur;
   }
 
@@ -306,9 +319,9 @@ private:
     std::vector<std::size_t> alloc(n_pinned, 0);
     for (std::size_t u = 0; u < unpinned_entries.size(); ++u) {
       std::size_t best_g = 0;
-      double best_space = gap_span[0] / static_cast<double>(alloc[0] + 1);
+      double best_space = gap_span[0] / static_cast<double>(alloc[0] + 2);
       for (std::size_t g = 1; g < n_pinned; ++g) {
-        const double space = gap_span[g] / static_cast<double>(alloc[g] + 1);
+        const double space = gap_span[g] / static_cast<double>(alloc[g] + 2);
         if (space > best_space) {
           best_space = space;
           best_g = g;
@@ -356,11 +369,7 @@ private:
       caps[s] = count_arc(sorted_hues, detail::wrap_unit_f(centers[s] - 0.5 * dist_prev[s]),
                           static_cast<float>(0.5 * (dist_prev[s] + dist_next[s])));
     }
-    std::ranges::sort(unpinned_slots, [&](std::size_t lhs, std::size_t rhs) {
-      if (caps[lhs] != caps[rhs])
-        return caps[lhs] > caps[rhs];
-      return lhs < rhs;
-    });
+    sort_slots_by_cap(unpinned_slots, caps);
     for (std::size_t k = 0; k < unpinned_slots.size(); ++k)
       cur.slot_entry[unpinned_slots[k]] = unpinned_entries[k];
 
@@ -372,35 +381,13 @@ private:
       tighten_arc(sorted_hues, sorted_col_hues, cur.slot_entry[s].count, oversample, cur.begin[s], cur.width[s]);
     }
 
-    double min_ratio = oversample;
-    double min_col_ratio = 1.0;
-    double min_gap = 1.0;
-    std::size_t total_count = 0;
-    for (std::size_t s = 0; s < n_sectors; ++s) {
-      const double next_begin = (s + 1 < n_sectors) ? cur.begin[s + 1] : (cur.begin[0] + 1.0);
-      cur.gap[s] = std::max(0.0, next_begin - (cur.begin[s] + cur.width[s]));
-      min_gap = std::min(min_gap, cur.gap[s]);
-      const float b = detail::wrap_unit_f(cur.begin[s]);
-      const float w = static_cast<float>(cur.width[s]);
-      const std::size_t cnt = count_arc(sorted_hues, b, w);
-      const std::size_t col_cnt = count_arc(sorted_col_hues, b, w);
-      total_count += cnt;
-      const double req = static_cast<double>(cur.slot_entry[s].count);
-      min_ratio = std::min(min_ratio, std::min(oversample, static_cast<double>(cnt) / req));
-      min_col_ratio = std::min(min_col_ratio, std::min(1.0, static_cast<double>(col_cnt) / req));
-    }
-
-    cur.min_ratio = min_ratio;
-    cur.min_col_ratio = min_col_ratio;
-    cur.min_gap = min_gap;
-    cur.total_count = total_count;
+    compute_gaps(cur);
     return cur;
   }
 
   // throws std::invalid_argument if cfg is invalid or specs contains negatives, non-finite hues, or duplicate pins
   static void validate_config(const sectors_config &cfg, std::span<const sector_spec> specs) {
-    if (!std::isfinite(cfg.max_fill_ratio) || !std::isfinite(cfg.oversample_ratio) ||
-        !std::isfinite(cfg.achromatic_threshold))
+    if (!detail::all_finite(cfg.max_fill_ratio, cfg.oversample_ratio, cfg.achromatic_threshold))
       throw std::invalid_argument("sectors_config contains non-finite value");
     if (cfg.max_fill_ratio <= 0.0f || cfg.max_fill_ratio > 1.0f)
       throw std::invalid_argument("sectors_config max_fill_ratio must be in (0, 1]");
@@ -519,8 +506,7 @@ private:
       _sample_count += sec.samples.size();
     }
     _min_hue_gap = min_gap_f;
-    _min_hue_neighbor_delta_e = detail::min_hue_neighbor_delta_e(
-        _sectors, [](const sector &sec) noexcept -> const auto & { return sec.samples; });
+    _min_hue_neighbor_delta_e = detail::min_hue_neighbor_delta_e(_sectors);
   }
 
   // validates specs and populates _sectors from grid samples
@@ -530,9 +516,9 @@ private:
     std::vector<sector_entry> active;
     for (std::size_t i = 0; i < specs.size(); ++i) {
       if (specs[i].count > 0) {
-        const bool is_pinned = specs[i].hue.has_value();
-        const double hue = is_pinned ? detail::wrap_unit(*specs[i].hue) : 0.0;
-        active.push_back({static_cast<int>(i), specs[i].count, hue, is_pinned});
+        const bool pinned = specs[i].hue.has_value();
+        const double hue = pinned ? detail::wrap_unit(*specs[i].hue) : 0.0;
+        active.push_back({static_cast<int>(i), specs[i].count, hue, pinned});
       }
     }
     if (active.empty())
@@ -572,7 +558,8 @@ private:
         if (s.in_srgb_gamut && s.oklch.c < ACHROMATIC_EPSILON && (quant_disabled || s.quant_delta_e <= quant_limit))
           gray_samples.push_back(s);
       }
-      // keep slot 0 and pinned sectors chromatic; among the rest pick smallest count, tie-breaking by highest index
+      // keep first active slot and pinned sectors chromatic; among the rest pick smallest count, tie-breaking by
+      // highest index
       std::size_t gray_pos = active.size();
       for (std::size_t i = 1; i < active.size(); ++i) {
         if (active[i].pinned)

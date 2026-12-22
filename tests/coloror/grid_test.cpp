@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "coloror/grid.h"
-#include "test.h"
+#include "s/test.h"
 
 namespace {
 
@@ -227,5 +227,5 @@ void test_min_delta_e() {
 int main() {
   test_uniform_grid();
   test_min_delta_e();
-  return test::finish();
+  return s::test::finish();
 }

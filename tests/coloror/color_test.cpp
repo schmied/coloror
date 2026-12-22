@@ -6,7 +6,7 @@
 #include <limits>
 
 #include "coloror/color.h"
-#include "test.h"
+#include "s/test.h"
 
 namespace {
 
@@ -58,14 +58,16 @@ void test_hue_helpers() {
 
   CHECK(coloror::hue_in_arc(0.95f, 0.90f, 0.20f));
   CHECK(coloror::hue_in_arc(0.05f, 0.90f, 0.20f));
+  CHECK(!coloror::hue_in_arc(0.10f, 0.90f, 0.20f));
   CHECK(!coloror::hue_in_arc(0.50f, 0.90f, 0.20f));
-  CHECK(coloror::hue_in_arc(0.30f, 0.30f, 0.0f));
+  CHECK(!coloror::hue_in_arc(0.30f, 0.30f, 0.0f));
   CHECK(!coloror::hue_in_arc(0.31f, 0.30f, 0.0f));
   CHECK(coloror::hue_in_arc(0.70f, 0.30f, 1.0f));
   CHECK(coloror::hue_in_arc(0.70f, 0.30f, 2.0f));
   CHECK(!coloror::hue_in_arc(0.30f, 0.30f, -0.1f));
   CHECK(coloror::hue_in_arc(0.25f, 0.25f, 0.5f));
-  CHECK(coloror::hue_in_arc(0.75f, 0.25f, 0.5f));
+  CHECK(coloror::hue_in_arc(0.749f, 0.25f, 0.5f));
+  CHECK(!coloror::hue_in_arc(0.75f, 0.25f, 0.5f));
   CHECK(!coloror::hue_in_arc(0.76f, 0.25f, 0.5f));
   CHECK(coloror::hue_in_arc(0.95f, -0.1f, 0.2f));
   CHECK(coloror::hue_in_arc(0.05f, -0.1f, 0.2f));
@@ -76,6 +78,9 @@ void test_hue_helpers() {
   CHECK(!coloror::hue_in_arc(0.5f, qnan, 1.0f));
   CHECK(!coloror::hue_in_arc(0.5f, 0.0f, qnan));
   CHECK(!coloror::hue_in_arc(0.5f, 0.0f, inf));
+  CHECK(!coloror::hue_in_arc(0.0f, 1e-17f, 0.25f));
+  CHECK(!coloror::hue_in_arc(1e-20f, 2e-20f, 0.1f));
+  CHECK(!coloror::hue_in_arc(0.0f, 1e-17f, 1.0f - 1e-6f));
 }
 
 // tests sRGB EOTF/OETF endpoints, threshold continuity, round-trips, wrappers, and sign preservation
@@ -289,5 +294,5 @@ int main() {
   test_oklab_references_and_roundtrips();
   test_gamut_detection();
   test_color_difference();
-  return test::finish();
+  return s::test::finish();
 }

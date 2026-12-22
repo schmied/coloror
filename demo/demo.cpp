@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <format>
 #include <span>
 #include <string>
@@ -50,13 +51,11 @@ void draw_hue_field(const char *name, float turns, int frac_digits) {
 }
 
 bool draw_hue_slider(const char *name, float &turns) {
-  const bool changed = s::gui::slider(name, turns, 0.0f, 1.0f, "%.3f", [](float v) {
-    return std::format("{:.3f}  {:.1f}{}", v, coloror::hue_degrees(v), DEG);
+  return s::gui::slider(name, turns, 0.0f, 0.999f, "%.3f", [](float v) {
+    const float wrapped = coloror::wrap_hue(v);
+    const float snapped = std::round(wrapped * 1000.0f) >= 1000.0f ? 0.0f : wrapped;
+    return std::format("{:.3f}  {:.1f}{}", snapped, coloror::hue_degrees(snapped), DEG);
   });
-  if (!changed)
-    return false;
-  turns = coloror::wrap_hue(turns);
-  return true;
 }
 
 //////////////////////////////////////////////////////////// sample inspection
@@ -155,27 +154,37 @@ constexpr count_preset PRESETS[] = {
     {"12x8", 12, make_uniform_counts(12, 8)}, {"12x16", 12, make_uniform_counts(12, 16)},
 };
 
+// returns clamped active sector count as size_t
+[[nodiscard]] std::size_t active_sector_count(const demo_state &state) noexcept {
+  return static_cast<std::size_t>(std::clamp(state.sector_count, 0, static_cast<int>(MAX_SECTORS)));
+}
+
+// converts hue turns to an integer degree in [0, 359]
+[[nodiscard]] int hue_deg_int(float turns) noexcept {
+  return ((static_cast<int>(std::lround(coloror::hue_degrees(turns))) % 360) + 360) % 360;
+}
+
 // syncs unpinned active slot hues from current sector centers for dimmed live previews
 void sync_unpinned_hues(demo_state &state) noexcept {
-  const auto active_n = static_cast<std::size_t>(std::clamp(state.sector_count, 0, static_cast<int>(MAX_SECTORS)));
+  const std::size_t active_n = active_sector_count(state);
   for (std::size_t i = 0; i < active_n; ++i) {
     if (state.sector_pinned[i])
       continue;
     const auto *sec = state.sectors.find(static_cast<int>(i));
-    if (sec != nullptr && !sec->achromatic) {
-      const int deg = static_cast<int>(std::lround(coloror::hue_degrees(sec->hue_center())));
-      state.sector_hues[i] = ((deg % 360) + 360) % 360;
-    }
+    if (sec != nullptr && !sec->achromatic)
+      state.sector_hues[i] = hue_deg_int(sec->hue_center());
   }
 }
 
-// nudges slot idx in direction dir until its degree differs from all other pinned slots
-void nudge_duplicate_hue(demo_state &state, std::size_t active_n, std::size_t idx, int dir) noexcept {
+// nudges slot idx in direction dir until its degree differs from other pinned slots in [0, limit)
+void nudge_duplicate_hue(demo_state &state, std::size_t limit, std::size_t idx, int dir,
+                         bool active_only = false) noexcept {
   const int step = dir < 0 ? -1 : 1;
   for (int iter = 0; iter < 360; ++iter) {
     bool clash = false;
-    for (std::size_t j = 0; j < active_n; ++j) {
-      if (j != idx && state.sector_pinned[j] && state.sector_hues[j] == state.sector_hues[idx]) {
+    for (std::size_t j = 0; j < limit; ++j) {
+      if (j != idx && (!active_only || state.sector_counts[j] > 0) && state.sector_pinned[j] &&
+          state.sector_hues[j] == state.sector_hues[idx]) {
         clash = true;
         break;
       }
@@ -205,7 +214,7 @@ void draw_preset_buttons(demo_state &state) {
 // draws sector_count slider and vertical sector_counts and sector_hues strips
 void draw_sector_sliders(demo_state &state) {
   state.sectors_dirty |= s::gui::slider("sector_count", state.sector_count, 0, static_cast<int>(MAX_SECTORS));
-  const auto active_n = static_cast<std::size_t>(std::clamp(state.sector_count, 0, static_cast<int>(MAX_SECTORS)));
+  const std::size_t active_n = active_sector_count(state);
   state.sectors_dirty |=
       s::gui::slider_strip("sector_counts", std::span<int>(state.sector_counts.data(), active_n), 0, 64, "s");
 
@@ -319,15 +328,19 @@ void draw_delta_e_matrix_field(std::size_t n, std::span<const float> matrix, std
       for (std::size_t c = 0; c < n; ++c) {
         const std::size_t ic = index_at(c);
         const float de = matrix[ir * n + ic];
-        const float norm = std::clamp(de / max_de, 0.0f, 1.0f);
-        const float l = 0.22f + 0.68f * norm;
         const float x0 = mat_pos.x + static_cast<float>(c) * cell_px;
         const float y0 = mat_pos.y + static_cast<float>(r) * cell_px;
-        cv.draw->AddRectFilled(ImVec2{x0, y0}, ImVec2{x0 + cell_px, y0 + cell_px},
-                               to_u32(coloror::srgb8_from_oklab({l, 0.0f, 0.0f})));
-        if (ir == ic) {
-          cv.draw->AddCircleFilled(ImVec2{x0 + 0.5f * cell_px, y0 + 0.5f * cell_px}, std::max(1.5f, cell_px * 0.14f),
-                                   theme.contrast_u32(l));
+        if (de < 0.0f) {
+          cv.draw->AddRect(ImVec2{x0, y0}, ImVec2{x0 + cell_px, y0 + cell_px}, theme.low_u32);
+        } else {
+          const float norm = std::clamp(de / max_de, 0.0f, 1.0f);
+          const float l = 0.22f + 0.68f * norm;
+          cv.draw->AddRectFilled(ImVec2{x0, y0}, ImVec2{x0 + cell_px, y0 + cell_px},
+                                 to_u32(coloror::srgb8_from_oklab({l, 0.0f, 0.0f})));
+          if (ir == ic && cell_px >= 4.0f) {
+            cv.draw->AddCircleFilled(ImVec2{x0 + 0.5f * cell_px, y0 + 0.5f * cell_px}, std::max(1.5f, cell_px * 0.14f),
+                                     theme.contrast_u32(l));
+          }
         }
       }
     }
@@ -345,13 +358,14 @@ void draw_delta_e_matrix_field(std::size_t n, std::span<const float> matrix, std
         const float de = matrix[ur * n + uc];
         const int id_r = id_of(ur);
         const int id_c = id_of(uc);
+        const std::string val = de < 0.0f ? std::string{"-"} : s::gui::fmt_float(de, 1, 4);
         s::gui::tooltip("delta_e_matrix", TOOLTIP_WIDTH_COMPACT, [&] {
           if (ur == uc) {
             s::gui::text(labels.single, std::format("{}{}", labels.prefix, id_r));
-            s::gui::number(labels.diag, s::gui::fmt_float(de, 1, 4));
+            s::gui::number(labels.diag, val);
           } else {
             s::gui::text(labels.pair, std::format("{}{} vs {}{}", labels.prefix, id_r, labels.prefix, id_c));
-            s::gui::number(labels.off, s::gui::fmt_float(de, 1, 4));
+            s::gui::number(labels.off, val);
           }
         });
       }
@@ -515,13 +529,14 @@ void draw_hue_leaf(demo_state &state, const hue_leaf &leaf, std::vector<sample_p
     const auto *s = entry.sample;
     const bool sel = show_players && entry.player_index >= 0;
     const ImVec2 p = cl_to_screen(pl, s->oklch);
-    points.push_back({sel ? 1.0f : 0.0f, p.x, p.y, sm.half_px, to_u32(s->srgb8), s, entry.player_index, sel});
+    points.push_back(
+        {sel ? 1.0f : 0.0f, p.x, p.y, sm.half_px, to_u32(s->srgb8), s, sel ? entry.player_index : -1, sel});
   }
   draw_sorted_points(state, points, pl.cv, true, team_index, achromatic);
 
-  const ImVec2 hsz = ImGui::CalcTextSize(header.data(), header.data() + header.size());
+  const ImVec2 hsz = ImGui::CalcTextSize(header.c_str());
   cv.draw->AddText(ImVec2{std::floor(cv.origin.x + tile_w - hsz.x), cv.origin.y}, s::gui::current_theme().low_u32,
-                   header.data(), header.data() + header.size());
+                   header.c_str());
 
   ImGui::PopID();
 }
@@ -548,12 +563,31 @@ void draw_hue_leaves_tile(demo_state &state, bool show_players) {
     const float plot_h = plot_sz.y;
     const float degree_w = ImGui::CalcTextSize(std::format("s31 64/999 (359+180){}", DEG).c_str()).x;
     const float achromatic_w = ImGui::CalcTextSize("s31 64/999 (achromatic)").x;
-    const float header_w = std::max(degree_w, achromatic_w);
+    float header_w = std::max(degree_w, achromatic_w);
+
+    const std::vector<std::size_t> order = chromatic_order(state.sectors);
+    std::vector<std::string> headers;
+    headers.reserve(order.size());
+    for (std::size_t idx : order) {
+      const auto &sec = state.sectors[idx];
+      const std::size_t num = (show_players && idx < state.mode_team.size()) ? state.mode_team[idx].players.size()
+                                                                             : static_cast<std::size_t>(sec.count);
+      const std::size_t denom = show_players ? static_cast<std::size_t>(sec.count) : sec.samples.size();
+      if (sec.achromatic) {
+        headers.push_back(std::format("{}{} {}/{} (achromatic)", show_players ? 't' : 's', sec.index, num, denom));
+      } else {
+        const int begin_deg = hue_deg_int(sec.hue_begin);
+        const int width_deg = static_cast<int>(std::lround(coloror::hue_degrees(sec.hue_width)));
+        headers.push_back(std::format("{}{} {}/{} ({}+{}){}", show_players ? 't' : 's', sec.index, num, denom,
+                                      begin_deg, width_deg, DEG));
+      }
+      header_w = std::max(header_w, ImGui::CalcTextSize(headers.back().c_str()).x);
+    }
+
     const float l_label_w = ImGui::CalcTextSize("l").x;
     const float tile_w = std::max(plot_w, l_label_w + s::gui::current_spacing().item + header_w);
     const float leaf_gap_x = s::gui::current_spacing().edge;
 
-    const std::vector<std::size_t> order = chromatic_order(state.sectors);
     float cursor_x = 0.0f;
     for (std::size_t k = 0; k < order.size(); ++k) {
       const std::size_t idx = order[k];
@@ -568,13 +602,7 @@ void draw_hue_leaves_tile(demo_state &state, bool show_players) {
           cursor_x = 0.0f;
         }
       }
-      const std::string header = sec.achromatic
-                                     ? std::format("{}{} {}/{} (achromatic)", show_players ? 't' : 's', sec.index,
-                                                   sec.count, sec.samples.size())
-                                     : std::format("{}{} {}/{} ({:.0f}+{:.0f}){}", show_players ? 't' : 's', sec.index,
-                                                   sec.count, sec.samples.size(), coloror::hue_degrees(sec.hue_begin),
-                                                   coloror::hue_degrees(sec.hue_width), DEG);
-      draw_hue_leaf(state, leaf, cache.points, sec.index, show_players ? sec.index : -1, header, plot_w, plot_h, sm,
+      draw_hue_leaf(state, leaf, cache.points, sec.index, show_players ? sec.index : -1, headers[k], plot_w, plot_h, sm,
                     tile_w, show_players, sec.achromatic);
       cursor_x += tile_w;
     }
@@ -597,24 +625,13 @@ void update_state(demo_state &state) {
     ++state.mode_ffa_rev;
   }
   if (state.sectors_dirty) {
-    const auto active_n = static_cast<std::size_t>(std::clamp(state.sector_count, 0, static_cast<int>(MAX_SECTORS)));
+    const std::size_t active_n = active_sector_count(state);
     std::vector<coloror::sector_spec> specs;
     specs.reserve(active_n);
     for (std::size_t i = 0; i < active_n; ++i) {
       if (state.sector_counts[i] > 0 && state.sector_pinned[i]) {
         // defensively deduplicate pinned degrees so sectors never throws
-        for (int iter = 0; iter < 360; ++iter) {
-          bool clash = false;
-          for (std::size_t j = 0; j < i; ++j) {
-            if (state.sector_counts[j] > 0 && state.sector_pinned[j] && state.sector_hues[j] == state.sector_hues[i]) {
-              clash = true;
-              break;
-            }
-          }
-          if (!clash)
-            break;
-          state.sector_hues[i] = (state.sector_hues[i] + 1) % 360;
-        }
+        nudge_duplicate_hue(state, i, i, 1, true);
         specs.emplace_back(state.sector_counts[i], static_cast<float>(state.sector_hues[i]) / 360.0f);
       } else {
         specs.emplace_back(state.sector_counts[i]);

@@ -31,13 +31,16 @@ void ensure_mode_team_matrix(const demo_state &state, mode_team_tab_state &st) {
   st.cached_mode_team_rev = state.mode_team_rev;
 
   const std::size_t n = state.mode_team.size();
-  st.delta_e_matrix.assign(n * n, 0.0f);
+  st.delta_e_matrix.assign(n * n, -1.0f);
   st.order = chromatic_order(state.mode_team);
   st.ids.resize(n);
   for (std::size_t i = 0; i < n; ++i) {
     st.ids[i] = state.mode_team[i].index;
-    st.delta_e_matrix[i * n + i] = state.mode_team[i].min_intra_delta_e;
+    if (state.mode_team[i].players.size() >= 2)
+      st.delta_e_matrix[i * n + i] = state.mode_team[i].min_intra_delta_e;
     for (std::size_t j = i + 1; j < n; ++j) {
+      if (state.mode_team[i].players.empty() || state.mode_team[j].players.empty())
+        continue;
       const float de = coloror::min_delta_e(state.mode_team[i].players, state.mode_team[j].players);
       st.delta_e_matrix[i * n + j] = de;
       st.delta_e_matrix[j * n + i] = de;
@@ -106,7 +109,8 @@ void draw_team_palettes_tile(demo_state &state) {
         const coloror::srgb8 tc_rgb = coloror::srgb8_from_oklab(t.centroid);
         tcv.draw->AddRectFilled(tcv.origin, ImVec2{tcv.origin.x + swatch_px, tcv.origin.y + swatch_px}, to_u32(tc_rgb));
         s::gui::draw_text_centered(tcv.draw, ImVec2{tcv.origin.x + 0.5f * swatch_px, tcv.origin.y + 0.5f * swatch_px},
-                                   theme.contrast_u32(t.centroid.l), std::format("t{}", t.index));
+                                   theme.contrast_u32(display_lightness(t.centroid, tc_rgb)),
+                                   std::format("t{}", t.index));
         if (tcv.hovered) {
           tcv.draw->AddRect(tcv.origin, ImVec2{tcv.origin.x + swatch_px, tcv.origin.y + swatch_px}, theme.high_u32,
                             0.0f, 0, 1.5f);

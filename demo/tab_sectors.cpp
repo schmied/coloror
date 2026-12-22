@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <format>
+#include <utility>
 
 #include "demo.h"
 
@@ -47,27 +49,46 @@ void draw_hue_arcs_tile(const coloror::sectors &sectors) {
     constexpr float min_arc_width = 1.0f / 360.0f; // minimum 1-degree visible arc width
     const ImVec2 center{cv.origin.x + r_max, cv.origin.y + r_max};
 
+    const float wheel_pad =
+        std::min(0.5f / static_cast<float>(wheel_steps), 0.5f / (TWO_PI * std::max(1.0f, r_wheel_in)));
     for (int i = 0; i < wheel_steps; ++i) {
       const float h0 = static_cast<float>(i) / static_cast<float>(wheel_steps);
       const float h1 = static_cast<float>(i + 1) / static_cast<float>(wheel_steps);
       const auto rgb = coloror::srgb8_from_oklab(coloror::oklab_from_oklch({0.72f, 0.14f, 0.5f * (h0 + h1)}));
-      s::gui::draw_arc_quad(cv.draw, center, r_wheel_in, r_wheel_out, h0, h1, to_u32(rgb));
+      s::gui::draw_arc_quad(cv.draw, center, r_wheel_in, r_wheel_out, h0, h1 + wheel_pad, to_u32(rgb));
     }
 
+    std::size_t chrom_n = sectors.size();
+    while (chrom_n > 0 && sectors[chrom_n - 1].achromatic)
+      --chrom_n;
+
+    // clamp thin-arc expansion to half of each adjacent gap so inflated bands never overlap neighbors
+    const auto visual_arc = [&](std::size_t idx) noexcept -> std::pair<float, float> {
+      const auto &sec = sectors[idx];
+      if (sec.hue_width >= min_arc_width || chrom_n == 0)
+        return {sec.hue_begin, sec.hue_width};
+      const float gap_prev = sectors[(idx + chrom_n - 1) % chrom_n].hue_gap_next;
+      const float gap_next = sec.hue_gap_next;
+      const float half_need = 0.5f * (min_arc_width - sec.hue_width);
+      const float exp_l = std::min(half_need, 0.5f * std::max(0.0f, gap_prev));
+      const float exp_r = std::min(half_need, 0.5f * std::max(0.0f, gap_next));
+      return {coloror::wrap_hue(sec.hue_begin - exp_l), sec.hue_width + exp_l + exp_r};
+    };
+
     const float r_center = r_wheel_in * 0.65f;
-    const coloror::sector *achrom = nullptr;
-    for (const auto &sec : sectors) {
-      if (sec.achromatic) {
-        achrom = &sec;
-        continue;
-      }
+    const coloror::sector *achrom = chrom_n < sectors.size() ? &sectors[chrom_n] : nullptr;
+    for (std::size_t i = 0; i < chrom_n; ++i) {
+      const auto &sec = sectors[i];
       const ImU32 band_color = to_u32(coloror::srgb8_from_oklab(sector_centroid(sec)));
-      const float vis_w = std::max(sec.hue_width, min_arc_width);
+      const auto [vis_b, vis_w] = visual_arc(i);
       const int segs = std::max(4, static_cast<int>(std::ceil(vis_w * 72.0f)));
+      const float seg_w = vis_w / static_cast<float>(segs);
+      const float band_pad = std::min(0.5f * seg_w, 0.5f / (TWO_PI * std::max(1.0f, r_band_in)));
       for (int j = 0; j < segs; ++j) {
-        const float h0 = sec.hue_begin + vis_w * (static_cast<float>(j) / static_cast<float>(segs));
-        const float h1 = sec.hue_begin + vis_w * (static_cast<float>(j + 1) / static_cast<float>(segs));
-        s::gui::draw_arc_quad(cv.draw, center, r_band_in, r_band_out, h0, h1, band_color);
+        const float h0 = vis_b + seg_w * static_cast<float>(j);
+        const float h1 = vis_b + seg_w * static_cast<float>(j + 1);
+        const float pad = (j + 1 < segs || vis_w >= 1.0f) ? band_pad : 0.0f;
+        s::gui::draw_arc_quad(cv.draw, center, r_band_in, r_band_out, h0, h1 + pad, band_color);
       }
 
       const float am = TWO_PI * sec.hue_center();
@@ -77,8 +98,10 @@ void draw_hue_arcs_tile(const coloror::sectors &sectors) {
 
     if (achrom != nullptr) {
       const coloror::oklab cent = sector_centroid(*achrom);
-      cv.draw->AddCircleFilled(center, r_center, to_u32(coloror::srgb8_from_oklab(cent)));
-      s::gui::draw_text_centered(cv.draw, center, theme.contrast_u32(cent.l), std::format("s{}", achrom->index));
+      const coloror::srgb8 rgb = coloror::srgb8_from_oklab(cent);
+      cv.draw->AddCircleFilled(center, r_center, to_u32(rgb));
+      s::gui::draw_text_centered(cv.draw, center, theme.contrast_u32(display_lightness(cent, rgb)),
+                                 std::format("s{}", achrom->index));
     }
 
     if (cv.hovered) {
@@ -91,10 +114,20 @@ void draw_hue_arcs_tile(const coloror::sectors &sectors) {
         hovered_sec = achrom;
       } else if (dist >= r_wheel_out && dist <= r_max) {
         const float mh = coloror::wrap_hue(std::atan2(dy, dx) / TWO_PI);
-        for (const auto &sec : sectors) {
-          if (!sec.achromatic && coloror::hue_in_arc(mh, sec.hue_begin, std::max(sec.hue_width, min_arc_width))) {
-            hovered_sec = &sec;
+        // prefer true arcs before falling back to gap-clamped visual arcs
+        for (std::size_t i = 0; i < chrom_n; ++i) {
+          if (coloror::hue_in_arc(mh, sectors[i].hue_begin, sectors[i].hue_width)) {
+            hovered_sec = &sectors[i];
             break;
+          }
+        }
+        if (hovered_sec == nullptr) {
+          for (std::size_t i = 0; i < chrom_n; ++i) {
+            const auto [vis_b, vis_w] = visual_arc(i);
+            if (coloror::hue_in_arc(mh, vis_b, vis_w)) {
+              hovered_sec = &sectors[i];
+              break;
+            }
           }
         }
       }

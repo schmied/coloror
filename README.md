@@ -15,7 +15,7 @@ int main() {
   const coloror::mode_team palette(hue_sectors);
 
   for (const auto &t : palette) {
-    // t.players holds up to t.count maximally distinguishable srgb8/oklab/oklch samples
+    // t.players holds up to t.count maximally distinguishable sRGB8/Oklab/OkLCh samples
   }
 }
 ```

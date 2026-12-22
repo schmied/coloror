@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -47,9 +48,7 @@ namespace detail {
 inline constexpr double TIE_EPS = 1e-8; // squared delta_e and preference tie margin above float32 noise
 
 // returns true if all Oklab channels are finite
-[[nodiscard]] inline bool valid_oklab(oklab c) noexcept {
-  return std::isfinite(c.l) && std::isfinite(c.a) && std::isfinite(c.b);
-}
+[[nodiscard]] inline bool valid_oklab(oklab c) noexcept { return all_finite(c.l, c.a, c.b); }
 
 // minimum squared Oklab delta_e between samples and Oklab colors (+inf if either is empty)
 [[nodiscard]] inline double min_delta_e_sq_between(std::span<const sample> items,
@@ -60,6 +59,17 @@ inline constexpr double TIE_EPS = 1e-8; // squared delta_e and preference tie ma
       min_sq = std::min(min_sq, delta_e_sq_d(s.oklab, c));
   }
   return min_sq;
+}
+
+// minimum Oklab delta_e across pairwise items and item-fixed pairs (0 if no pairs)
+[[nodiscard]] inline float min_delta_e_with_fixed(std::span<const sample> items,
+                                                  std::span<const oklab> fixed) noexcept {
+  double min_sq = min_delta_e_sq_between(items, fixed);
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    for (std::size_t j = i + 1; j < items.size(); ++j)
+      min_sq = std::min(min_sq, delta_e_sq_d(items[i].oklab, items[j].oklab));
+  }
+  return std::isfinite(min_sq) ? static_cast<float>(std::sqrt(min_sq)) : 0.0f;
 }
 
 // treats +inf as an empty constraint that outranks any finite distance

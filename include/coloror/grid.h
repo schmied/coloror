@@ -40,6 +40,20 @@ struct sample {
   bool operator==(const sample &) const = default;
 };
 
+namespace detail {
+
+// minimum squared Oklab delta_e between two sample sets (+inf if either is empty)
+[[nodiscard]] inline double min_sample_delta_e_sq(std::span<const sample> a, std::span<const sample> b) noexcept {
+  double min_sq = std::numeric_limits<double>::infinity();
+  for (const auto &p : a) {
+    for (const auto &q : b)
+      min_sq = std::min(min_sq, delta_e_sq_d(p.oklab, q.oklab));
+  }
+  return min_sq;
+}
+
+} // namespace detail
+
 // minimum pairwise Oklab delta_e among items (0 if fewer than two)
 [[nodiscard]] inline float min_delta_e(std::span<const sample> items) noexcept {
   if (items.size() < 2)
@@ -54,17 +68,8 @@ struct sample {
 
 // minimum Oklab delta_e between any pair of samples across two sets (0 if either is empty)
 [[nodiscard]] inline float min_delta_e(std::span<const sample> a, std::span<const sample> b) noexcept {
-  if (a.empty() || b.empty())
-    return 0.0f;
-  double min_sq = std::numeric_limits<double>::infinity();
-  for (const auto &p : a) {
-    for (const auto &q : b) {
-      const double d_sq = detail::delta_e_sq_d(p.oklab, q.oklab);
-      if (d_sq < min_sq)
-        min_sq = d_sq;
-    }
-  }
-  return static_cast<float>(std::sqrt(min_sq));
+  const double min_sq = detail::min_sample_delta_e_sq(a, b);
+  return std::isfinite(min_sq) ? static_cast<float>(std::sqrt(min_sq)) : 0.0f;
 }
 
 // configuration for a uniform 3D cartesian Oklab grid
@@ -78,8 +83,7 @@ struct grid_config {
 
   // max allowed quant_delta_e of valid samples (0 if disabled or parameters are invalid)
   [[nodiscard]] float quant_delta_e_limit() const noexcept {
-    if (!std::isfinite(delta_e_step) || !std::isfinite(max_quant_ratio) || delta_e_step <= 0.0f ||
-        max_quant_ratio <= 0.0f)
+    if (!detail::all_finite(delta_e_step, max_quant_ratio) || delta_e_step <= 0.0f || max_quant_ratio <= 0.0f)
       return 0.0f;
     return delta_e_step * max_quant_ratio;
   }
@@ -118,8 +122,8 @@ private:
 
   // throws std::invalid_argument if cfg is non-finite or out of range
   static void validate_config(const grid_config &cfg) {
-    if (!std::isfinite(cfg.delta_e_step) || !std::isfinite(cfg.lightness_min) || !std::isfinite(cfg.lightness_max) ||
-        !std::isfinite(cfg.chroma_min) || !std::isfinite(cfg.chroma_max) || !std::isfinite(cfg.max_quant_ratio))
+    if (!detail::all_finite(cfg.delta_e_step, cfg.lightness_min, cfg.lightness_max, cfg.chroma_min, cfg.chroma_max,
+                            cfg.max_quant_ratio))
       throw std::invalid_argument("grid_config contains non-finite value");
     if (cfg.delta_e_step <= 0.0f)
       throw std::invalid_argument("grid_config delta_e_step must be positive");

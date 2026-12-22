@@ -91,6 +91,11 @@ void update_state(demo_state &state);
   return IM_COL32(c.r, c.g, c.b, a);
 }
 
+// returns rendered Oklab lightness of lab after sRGB gamut clamping when out of gamut
+[[nodiscard]] inline float display_lightness(coloror::oklab lab, coloror::srgb8 rgb) noexcept {
+  return coloror::in_srgb_gamut(coloror::srgb_linear_from_oklab(lab)) ? lab.l : coloror::oklab_from_srgb8(rgb).l;
+}
+
 // pixel sizes derived from app_config::sample_size for consistent rendering across plots
 struct sample_metrics {
   float px{};        // valid or selected sample square side length in pixels
@@ -151,7 +156,7 @@ template <typename Vec> [[nodiscard]] std::vector<std::size_t> chromatic_order(c
 // renders a number field displaying hue turns and degrees
 void draw_hue_field(const char *name, float turns, int frac_digits = 3);
 
-// renders a wrapped hue slider displaying both turns and degrees
+// renders a hue slider in [0, 1) displaying both turns and degrees
 bool draw_hue_slider(const char *name, float &turns);
 
 //////////////////////////////////////////////////////////// sample inspection
@@ -183,7 +188,7 @@ struct delta_e_matrix_labels {
   const char *off{};    // tooltip metric name for off-diagonal entry ("min_delta_e" or "delta_e")
 };
 
-// draws a square pairwise delta_e heatmap matrix inside a GUI field
+// draws a square pairwise delta_e heatmap matrix inside a GUI field (negative entries render as missing)
 void draw_delta_e_matrix_field(std::size_t n, std::span<const float> matrix, std::span<const std::size_t> order,
                                std::span<const int> ids, const delta_e_matrix_labels &labels);
 

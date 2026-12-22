@@ -30,7 +30,7 @@ private:
   bool _owns_instance{false};
 
   // returns process-wide flag enforcing a single active ig instance
-  static std::atomic<bool> &active() noexcept {
+  [[nodiscard]] static std::atomic<bool> &active() noexcept {
     static std::atomic<bool> flag{false};
     return flag;
   }
@@ -76,9 +76,7 @@ public:
         throw std::runtime_error("ImGui::CreateContext");
 
       ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-#ifdef __EMSCRIPTEN__
       ImGui::GetIO().IniFilename = nullptr;
-#endif
 
       if (!ImGui_ImplSDL2_InitForSDLRenderer(_sdl2.window(), _sdl2.renderer()))
         throw std::runtime_error("ImGui_ImplSDL2_InitForSDLRenderer");

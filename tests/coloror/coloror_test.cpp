@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: 0BSD
 
 #include "coloror/coloror.h"
-#include "test.h"
+#include "s/test.h"
 
 namespace {
 
@@ -32,5 +32,5 @@ void test_umbrella_pipeline() {
 
 int main() {
   test_umbrella_pipeline();
-  return test::finish();
+  return s::test::finish();
 }

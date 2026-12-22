@@ -4,7 +4,7 @@
 #include <stdexcept>
 
 #include "s/sdl2.h"
-#include "test.h"
+#include "s/test.h"
 
 namespace {
 
@@ -46,5 +46,5 @@ int main() {
   SDL_SetHint(SDL_HINT_VIDEODRIVER, "dummy");
   test_lifecycle_and_singleton();
   test_frame_loop();
-  return test::finish();
+  return s::test::finish();
 }

@@ -121,11 +121,12 @@ void draw_probe_swatches_field(coloror::oklab lab_1, coloror::oklab lab_2) {
                                     ? "1, 2 clamped"
                                     : (!ev1.in_srgb_gamut ? "1 clamped" : (!ev2.in_srgb_gamut ? "2 clamped" : ""));
 
+  const float l1 = ev1.in_srgb_gamut ? lab_1.l : coloror::oklab_from_srgb8(ev1.srgb8).l;
+  const float l2 = ev2.in_srgb_gamut ? lab_2.l : coloror::oklab_from_srgb8(ev2.srgb8).l;
   constexpr float probe_swatch_w = 56.0f; // matches layout::number_width for column alignment
-  s::gui::swatch(
-      "probes",
-      {{to_u32(ev1.srgb8), "1", theme.contrast_u32(lab_1.l)}, {to_u32(ev2.srgb8), "2", theme.contrast_u32(lab_2.l)}},
-      probe_swatch_w, note, &theme.warn);
+  s::gui::swatch("probes",
+                 {{to_u32(ev1.srgb8), "1", theme.contrast_u32(l1)}, {to_u32(ev2.srgb8), "2", theme.contrast_u32(l2)}},
+                 probe_swatch_w, note, &theme.warn);
 }
 
 // draws the OkLCh sliders and derived color fields for one probe

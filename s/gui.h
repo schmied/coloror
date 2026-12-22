@@ -9,8 +9,10 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdio>
+#include <exception>
 #include <format>
 #include <initializer_list>
+#include <memory>
 #include <numbers>
 #include <span>
 #include <stdexcept>
@@ -52,6 +54,33 @@ enum class area { user, visual };
 
 // converts a nullable C-string pointer to a valid non-null pointer
 [[nodiscard]] inline const char *safe_cstr(const char *s) noexcept { return s ? s : ""; }
+
+// returns true if a float is finite
+[[nodiscard]] inline bool finite(float v) noexcept { return std::isfinite(v); }
+// returns true if a double is finite
+[[nodiscard]] inline bool finite(double v) noexcept { return std::isfinite(v); }
+// returns true if both components of v are finite
+[[nodiscard]] inline bool finite(ImVec2 v) noexcept { return std::isfinite(v.x) && std::isfinite(v.y); }
+
+// returns true if every floating-point or ImVec2 argument is finite
+template <typename... Ts> [[nodiscard]] inline bool all_finite(Ts... values) noexcept {
+  return (finite(values) && ...);
+}
+
+// returns pixel size of a string_view using Dear ImGui's active font
+[[nodiscard]] inline ImVec2 text_size(std::string_view content) {
+  return ImGui::CalcTextSize(content.data(), content.data() + content.size());
+}
+
+// renders an unformatted string_view into the current Dear ImGui window
+inline void text_unformatted(std::string_view content) {
+  ImGui::TextUnformatted(content.data(), content.data() + content.size());
+}
+
+// draws a string_view into draw at pos in color
+inline void add_text(ImDrawList *draw, ImVec2 pos, ImU32 color, std::string_view content) {
+  draw->AddText(pos, color, content.data(), content.data() + content.size());
+}
 
 } // namespace detail
 
@@ -251,10 +280,17 @@ template <std::integral T>
 // formats a floating-point number with aligned integer width and optional sign
 [[nodiscard]] inline std::string fmt_float(double value, int int_digits, int frac_digits, bool show_sign = false) {
   const int frac = std::clamp(frac_digits, 0, 12);
-  // zero magnitudes smaller than half the last displayed digit to suppress -0.000
-  const double eps = 0.5 * std::pow(10.0, -frac);
-  const double clean = std::abs(value) <= eps ? 0.0 : value;
   const int total_w = (show_sign ? 1 : 0) + std::max(1, int_digits) + (frac > 0 ? 1 + frac : 0);
+  double clean = (value == 0.0) ? 0.0 : value;
+  if (clean < 0.0) {
+    const double eps = 0.5 * std::pow(10.0, -frac);
+    // suppress -0.000 only when the formatted magnitude actually rounds to zero
+    if (-clean <= eps * (1.0 + 1e-12)) {
+      const std::string mag = std::format("{:.{}f}", -clean, frac);
+      if (mag.find_first_not_of("0.") == std::string::npos)
+        clean = 0.0;
+    }
+  }
   if (show_sign)
     return std::format("{:+{}.{}f}", clean, total_w, frac);
   return std::format("{:{}.{}f}", clean, total_w, frac);
@@ -327,6 +363,8 @@ struct frame_state {
   bool in_frame{false};                                            // true while inside frame()
   bool in_tab_bar{false};                                          // true while inside the root tab bar
   bool in_tile{false};                                             // true while inside tile() or tooltip()
+  bool in_field{false};                                            // true while inside field()
+  bool last_item_editing{false};        // true if the last submitted field or slider is in keyboard edit mode
   int split_id{0};                      // per-frame counter preventing sibling hstack/vstack ID collisions
   ImGuiID slider_edit_id{0};            // active slider item ID in keyboard edit mode
   bool slider_edit_seen{false};         // true if slider_edit_id was rendered in the current frame
@@ -373,6 +411,9 @@ inline void update_mouse_moved(frame_state &st) noexcept {
 
 // returns true if the last submitted item is hovered after initial pointer activity
 [[nodiscard]] inline bool hovered() noexcept { return detail::state().mouse_moved && ImGui::IsItemHovered(); }
+
+// returns true if the last submitted item is active or in keyboard slider edit mode
+[[nodiscard]] inline bool active() noexcept { return ImGui::IsItemActive() || detail::state().last_item_editing; }
 
 //////////////////////////////////////////////////////////// tiles and splits
 
@@ -434,6 +475,8 @@ inline void split(Fns &&...fns) {
     const float major = (idx + 1 == n) ? std::max(1.0f, inner - cell * static_cast<float>(n - 1)) : cell;
     const ImVec2 sz = Horizontal ? ImVec2{major, std::max(1.0f, avail.y)} : ImVec2{std::max(1.0f, avail.x), major};
     st.edges = child_edges;
+    scoped_value count_guard(st.user_tile_count, 0);
+    scoped_value in_tile_guard(st.in_tile, false);
     if (ImGui::BeginChild("##slot", sz, ImGuiChildFlags_None,
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
       fn();
@@ -453,9 +496,10 @@ inline void overlay(std::string_view content) {
   auto &st = detail::state();
   if (content.empty() || !st.in_tile)
     return;
-  const ImVec2 tsz = ImGui::CalcTextSize(content.data(), content.data() + content.size());
-  ImGui::GetWindowDrawList()->AddText(ImVec2{std::floor(st.tile_top_right.x - tsz.x), std::floor(st.tile_top_right.y)},
-                                      st.current_theme.low_u32, content.data(), content.data() + content.size());
+  const ImVec2 tsz = detail::text_size(content);
+  detail::add_text(ImGui::GetWindowDrawList(),
+                   ImVec2{std::floor(st.tile_top_right.x - tsz.x), std::floor(st.tile_top_right.y)},
+                   st.current_theme.low_u32, content);
   st.tile_top_right.y += tsz.y + st.current_spacing.tight;
 }
 
@@ -568,7 +612,7 @@ namespace detail {
 inline void colored_text(std::string_view content, const ImVec4 *color) {
   if (color)
     ImGui::PushStyleColor(ImGuiCol_Text, *color);
-  ImGui::TextUnformatted(content.data(), content.data() + content.size());
+  detail::text_unformatted(content);
   if (color)
     ImGui::PopStyleColor();
 }
@@ -577,9 +621,8 @@ inline void colored_text(std::string_view content, const ImVec4 *color) {
 inline void draw_text_centered(ImDrawList *draw, ImVec2 center, ImU32 color, std::string_view content) {
   if (!draw || content.empty())
     return;
-  const ImVec2 sz = ImGui::CalcTextSize(content.data(), content.data() + content.size());
-  draw->AddText(ImVec2{std::floor(center.x - 0.5f * sz.x), std::floor(center.y - 0.5f * sz.y)}, color, content.data(),
-                content.data() + content.size());
+  const ImVec2 sz = text_size(content);
+  add_text(draw, ImVec2{std::floor(center.x - 0.5f * sz.x), std::floor(center.y - 0.5f * sz.y)}, color, content);
 }
 
 } // namespace detail
@@ -611,6 +654,8 @@ template <std::invocable ContentFn> inline decltype(auto) field(const char *name
   ImGui::SetCursorPosX(start_x + name_w);
   ImGui::BeginGroup();
   ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+  detail::state().last_item_editing = false;
+  detail::scoped_value field_guard(detail::state().in_field, true);
   if constexpr (std::is_void_v<std::invoke_result_t<ContentFn>>) {
     content_fn();
     ImGui::EndGroup();
@@ -644,7 +689,7 @@ inline void number(const char *name, std::string_view content, const ImVec4 *col
                    std::string_view suffix = {}) {
   field(name, [&] {
     const float col_w = std::min(detail::state().current_layout.number_width, ImGui::GetContentRegionAvail().x);
-    const float val_w = ImGui::CalcTextSize(content.data(), content.data() + content.size()).x;
+    const float val_w = detail::text_size(content).x;
     const float pad = std::max(0.0f, col_w - val_w);
     if (pad > 0.0f)
       ImGui::SetCursorPosX(ImGui::GetCursorPosX() + pad);
@@ -710,7 +755,7 @@ template <slider_scalar T> [[nodiscard]] inline bool valid_slider_fmt(const char
     if (specs > 0)
       return false;
     ++specs;
-    while (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0')
+    while (*p == '-' || *p == '+' || *p == ' ' || *p == '0' || (!std::same_as<T, int> && *p == '#'))
       ++p;
     int width_digits = 0;
     while (*p >= '0' && *p <= '9') {
@@ -745,7 +790,7 @@ template <slider_scalar T> [[nodiscard]] inline const char *safe_slider_fmt(cons
   return std::is_integral_v<T> ? "%d" : "%.3f";
 }
 
-// extracts fractional digit count from printf float format fmt, or -1 if unspecified
+// extracts fixed-point fractional digit count from printf %f/%F format fmt, or -1 otherwise
 [[nodiscard]] inline int format_precision(const char *fmt) noexcept {
   if (!fmt)
     return -1;
@@ -763,7 +808,10 @@ template <slider_scalar T> [[nodiscard]] inline const char *safe_slider_fmt(cons
   }
   if (*p != '%')
     return -1;
-  while (*p && *p != '.' && *p != 'f' && *p != 'F' && *p != 'g' && *p != 'G' && *p != 'e' && *p != 'E')
+  ++p;
+  while (*p == '-' || *p == '+' || *p == ' ' || *p == '0' || *p == '#')
+    ++p;
+  while (*p >= '0' && *p <= '9')
     ++p;
   if (*p != '.')
     return -1;
@@ -772,7 +820,7 @@ template <slider_scalar T> [[nodiscard]] inline const char *safe_slider_fmt(cons
     if (prec < 9)
       prec = std::min(9, prec * 10 + (*p - '0'));
   }
-  return prec;
+  return (*p == 'f' || *p == 'F') ? prec : -1;
 }
 
 // rounds a float to the fractional precision of fmt and suppresses -0.0f
@@ -807,7 +855,7 @@ inline bool slider_control(ImVec2 size, T &value, T min, T max, const char *fmt,
   auto &st = state();
   const char *safe_fmt = safe_slider_fmt<T>(fmt);
   if constexpr (std::same_as<T, float>) {
-    if (!std::isfinite(min) || !std::isfinite(max)) {
+    if (!all_finite(min, max)) {
       min = 0.0f;
       max = 0.0f;
     }
@@ -851,6 +899,10 @@ inline bool slider_control(ImVec2 size, T &value, T min, T max, const char *fmt,
     (void)ImGui::Shortcut(dec_key, ImGuiInputFlags_Repeat);
   }
   const bool editing = (st.slider_edit_id == item_id);
+  if (st.in_field)
+    st.last_item_editing |= editing;
+  else
+    st.last_item_editing = editing;
 
   const auto value_to_t = [&](T v) noexcept {
     if constexpr (std::same_as<T, float>) {
@@ -862,17 +914,18 @@ inline bool slider_control(ImVec2 size, T &value, T min, T max, const char *fmt,
     return static_cast<float>(std::clamp((static_cast<double>(v) - lo) / range, 0.0, 1.0));
   };
 
-  const auto grab_offset_for = [&](T v) {
+  const auto grab_pos_for = [&](T v) noexcept {
     const float tv = value_to_t(v);
-    return std::round((Vertical ? (1.0f - tv) : tv) * travel);
+    return (Vertical ? (1.0f - tv) : tv) * travel;
   };
+  const auto grab_offset_for = [&](T v) noexcept { return std::round(grab_pos_for(v)); };
   bool changed = false;
   const auto apply_value = [&](double raw) {
     if (!std::isfinite(raw))
       return;
     T next = value;
     if constexpr (std::same_as<T, int>)
-      next = static_cast<T>(std::clamp(static_cast<double>(std::lround(raw)), lo, hi));
+      next = static_cast<T>(std::llround(std::clamp(raw, lo, hi)));
     else
       next = std::clamp(round_to_format(static_cast<float>(raw), safe_fmt), min, max);
     if (next != value) {
@@ -884,9 +937,11 @@ inline bool slider_control(ImVec2 size, T &value, T min, T max, const char *fmt,
     const float axis_min = Vertical ? origin.y : origin.x;
     const float mouse = Vertical ? ImGui::GetIO().MousePos.y : ImGui::GetIO().MousePos.x;
     if (ImGui::IsItemActivated()) {
-      const float grab_min = axis_min + grab_offset_for(value);
+      const float exact_pos = grab_pos_for(value);
+      const float grab_min = axis_min + std::round(exact_pos);
+      // anchor drag offset to unrounded grab center so clicking the grab without moving never shifts value
       st.slider_grab_offset =
-          (mouse >= grab_min && mouse <= grab_min + grab) ? (mouse - (grab_min + 0.5f * grab)) : 0.0f;
+          (mouse >= grab_min && mouse <= grab_min + grab) ? (mouse - (axis_min + exact_pos + 0.5f * grab)) : 0.0f;
     }
     float raw_t = std::clamp((mouse - st.slider_grab_offset - (axis_min + 0.5f * grab)) / travel, 0.0f, 1.0f);
     if (Vertical)
@@ -917,6 +972,7 @@ inline bool slider_control(ImVec2 size, T &value, T min, T max, const char *fmt,
 
   const float grab_pos = grab_offset_for(value);
   const ImVec2 gp0 = Vertical ? ImVec2{origin.x, origin.y + grab_pos} : ImVec2{origin.x + grab_pos, origin.y};
+  // keep selector handle quadratic without inner track padding
   draw->AddRectFilled(gp0, ImVec2{gp0.x + grab, gp0.y + grab},
                       ImGui::GetColorU32(visual_active ? ImGuiCol_SliderGrabActive : ImGuiCol_SliderGrab));
   if (editing)
@@ -924,11 +980,11 @@ inline bool slider_control(ImVec2 size, T &value, T min, T max, const char *fmt,
 
   const std::string label(label_fn(value));
   if (!label.empty()) {
-    const ImVec2 tsz = ImGui::CalcTextSize(label.data(), label.data() + label.size());
+    const ImVec2 tsz = text_size(label);
     const float tx = std::floor(origin.x + 0.5f * (sz.x - tsz.x));
     const float ty = Vertical ? (origin.y + style.FramePadding.y) : std::floor(origin.y + 0.5f * (sz.y - tsz.y));
     draw->PushClipRect(origin, p1, true);
-    draw->AddText(ImVec2{tx, ty}, ImGui::GetColorU32(st.current_theme.high), label.data(), label.data() + label.size());
+    add_text(draw, ImVec2{tx, ty}, ImGui::GetColorU32(st.current_theme.high), label);
     draw->PopClipRect();
   }
   return changed;
@@ -969,7 +1025,7 @@ template <detail::slider_scalar T>
 inline bool slider_range(const char *min_name, const char *max_name, T &lo, T &hi, std::type_identity_t<T> min,
                          std::type_identity_t<T> max, const char *fmt = nullptr) {
   if constexpr (std::same_as<T, float>) {
-    if (!std::isfinite(min) || !std::isfinite(max)) {
+    if (!detail::all_finite(min, max)) {
       min = 0.0f;
       max = 0.0f;
     }
@@ -978,11 +1034,13 @@ inline bool slider_range(const char *min_name, const char *max_name, T &lo, T &h
     std::swap(min, max);
   bool changed = false;
   if (slider(min_name, lo, min, max, fmt)) {
-    hi = std::max(hi, lo);
+    if (!(hi >= lo))
+      hi = lo;
     changed = true;
   }
   if (slider(max_name, hi, min, max, fmt)) {
-    lo = std::min(lo, hi);
+    if (!(lo <= hi))
+      lo = hi;
     changed = true;
   }
   return changed;
@@ -996,7 +1054,8 @@ inline bool slider_strip(const char *name, std::span<int> values, int min, int m
   const char *pfx = detail::safe_cstr(prefix);
   return field(name, [&] {
     const ImGuiStyle &style = ImGui::GetStyle();
-    const float slider_w = ImGui::GetFrameHeight();
+    const float slider_w =
+        ImGui::GetFrameHeight(); // match hslider height so vslider selector stays quadratic without padding
     const float h = detail::min_finite(height, slider_w, 128.0f);
     const float strip_gap = detail::state().current_spacing.tight;
     const bool has_toggle = !enabled.empty();
@@ -1083,7 +1142,7 @@ inline bool checkbox(const char *name, bool &value) {
       max_label_w = std::max(max_label_w, ImGui::CalcTextSize(detail::safe_cstr(label)).x);
 
     // pick max column count fitting the widest label and spread buttons evenly across avail_w
-    const float min_btn_w = std::ceil(max_label_w + pad_x);
+    const float min_btn_w = std::max(1.0f, std::ceil(max_label_w + pad_x));
     const int cols = std::max(1, static_cast<int>(std::floor((avail_w + btn_gap) / (min_btn_w + btn_gap))));
     const float btn_w =
         std::max(min_btn_w, std::floor((avail_w - static_cast<float>(cols - 1) * btn_gap) / static_cast<float>(cols)));
@@ -1201,7 +1260,7 @@ inline void tab(const char *name, UserFn &&user_fn, VisualFn &&visual_fn) {
     return;
   const theme &t = st.current_theme;
   const char *safe_name = detail::safe_cstr(name);
-  const bool active = (st.active_tab == safe_name);
+  const bool selected = (st.active_tab == safe_name);
   // clear pending_tab immediately after applying SetSelected so user tab switches stay free
   ImGuiTabItemFlags flags = ImGuiTabItemFlags_None;
   if (!st.pending_tab.empty() && st.pending_tab == safe_name) {
@@ -1209,7 +1268,7 @@ inline void tab(const char *name, UserFn &&user_fn, VisualFn &&visual_fn) {
     st.pending_tab.clear();
   }
   // push per-tab TabHovered so hovering never flashes active or inactive tab backgrounds
-  ImGui::PushStyleColor(ImGuiCol_TabHovered, active ? t.low : t.bg);
+  ImGui::PushStyleColor(ImGuiCol_TabHovered, selected ? t.low : t.bg);
   const bool open = ImGui::BeginTabItem(safe_name, nullptr, flags);
   ImGui::PopStyleColor();
   if (!open)
@@ -1292,8 +1351,7 @@ template <std::invocable AppFn> inline void draw_app_tab(AppFn &&app_fn) {
         tile("log", [&] {
           ImGui::PushStyleColor(ImGuiCol_Text, st.current_theme.mid);
           if (ImGui::BeginChild("##app_log_entries", ImVec2{0.0f, 0.0f}, ImGuiChildFlags_None)) {
-            log::for_each(
-                [](std::string_view entry) { ImGui::TextUnformatted(entry.data(), entry.data() + entry.size()); });
+            log::for_each([](std::string_view entry) { text_unformatted(entry); });
             if (st.follow)
               ImGui::SetScrollHereY(1.0f);
           }
@@ -1325,8 +1383,7 @@ inline void frame(bool &running, TabsFn &&tabs_fn, AppFn &&app_fn, const layout 
   st.current_layout = safe_cfg;
   st.current_spacing = sp;
   st.split_id = 0;
-  if (!st.slider_edit_seen)
-    st.slider_edit_id = 0;
+  st.last_item_editing = false;
   st.slider_edit_seen = false;
   detail::update_mouse_moved(st);
   detail::apply_theme(t, sp);
@@ -1369,8 +1426,11 @@ inline void frame(bool &running, TabsFn &&tabs_fn, AppFn &&app_fn, const layout 
   }
   ImGui::End();
 
+  if (!st.slider_edit_seen)
+    st.slider_edit_id = 0;
+
   if (log::debug_mode()) {
-    constexpr const char *tag = "debug";
+    constexpr const char *tag = "debug"; // corner badge label when debug logging is active
     const ImVec2 sz = ImGui::CalcTextSize(tag);
     const ImVec2 pos{display.x - sz.x - sp.edge, display.y - sz.y - sp.edge};
     ImGui::GetForegroundDrawList()->AddText(pos, t.warn_u32, tag);
@@ -1382,56 +1442,133 @@ template <std::invocable TabsFn> inline void frame(bool &running, TabsFn &&tabs_
   frame(running, std::forward<TabsFn>(tabs_fn), [] {}, cfg);
 }
 
-// opens the SDL2/Dear ImGui application loop and invokes on_frame until closed
-template <std::invocable<bool &> FrameFn> inline void run(const char *title, FrameFn &&on_frame) {
-  auto &st = detail::state();
+namespace detail {
+
+// polls SDL2 events, handles F12/Escape, and renders one SDL2 + Dear ImGui frame
+template <typename FrameFn> inline void tick_frame(sdl2 &sdl, ig &gui_ctx, bool &running, FrameFn &on_frame) {
+  SDL_Event event{};
+  while (sdl.poll_event(event)) {
+    // intercept F12 before Dear ImGui to toggle info/debug log level globally
+    if ((event.type == SDL_KEYDOWN || event.type == SDL_KEYUP) && event.key.keysym.sym == SDLK_F12) {
+      if (event.type == SDL_KEYDOWN && event.key.repeat == 0) {
+        const bool next = !log::debug_mode();
+        log::set_debug_mode(next);
+        log::info("log level: {}", next ? "debug" : "info");
+      }
+      continue;
+    }
+    gui_ctx.process_event(event);
+#ifndef __EMSCRIPTEN__
+    if (event.type == SDL_QUIT ||
+        (event.type == SDL_KEYDOWN && event.key.repeat == 0 && event.key.keysym.sym == SDLK_ESCAPE && !popup_open() &&
+         state().slider_edit_id == 0 && !ImGui::GetIO().WantTextInput))
+      running = false;
+#endif
+  }
+
+  sdl.begin_frame();
+  gui_ctx.begin_frame();
+
+  on_frame(running);
+
+  gui_ctx.end_frame();
+  sdl.end_frame();
+}
+
+// resets session-scoped UI state at the start of run() without clearing pending_tab
+inline void reset_session(frame_state &st) noexcept {
+  st.has_initial_mouse = false;
+  st.mouse_moved = false;
+  st.active_tab.clear();
+  st.slider_edit_id = 0;
+  st.slider_edit_seen = false;
+}
+
+// owns SDL2, Dear ImGui, and app state for the lifetime of the native or browser loop
+template <typename State, typename FrameFn, typename... StateArgs>
+inline void run_loop(const char *title, FrameFn &&on_frame, StateArgs &&...state_args) {
+  auto &st = state();
   if (st.in_run)
     throw std::logic_error("s::gui::run already active");
-  detail::scoped_value run_guard(st.in_run, true);
-  detail::scoped_value edit_id_guard(st.slider_edit_id, ImGuiID{0});
-  detail::scoped_value edit_seen_guard(st.slider_edit_seen, false);
+#ifdef __EMSCRIPTEN__
+  // heap-allocated loop state that outlives run() when simulate_infinite_loop is false
+  struct web_loop {
+    sdl2 sdl;                       // SDL2 window and renderer
+    ig gui_ctx;                     // Dear ImGui context and backends
+    State app_state;                // user application state owned across browser frames
+    std::decay_t<FrameFn> on_frame; // per-frame user callback
+    bool running{true};             // loop running flag passed to on_frame
+
+    web_loop(const char *t, FrameFn &&fn, StateArgs &&...args)
+        : sdl(t), gui_ctx(sdl), app_state{std::forward<StateArgs>(args)...}, on_frame(std::forward<FrameFn>(fn)) {}
+  };
+  auto loop =
+      std::make_unique<web_loop>(title, std::forward<FrameFn>(on_frame), std::forward<StateArgs>(state_args)...);
+  st.app_title = (title && title[0] != '\0') ? title : "log";
+  st.in_run = true;
+  reset_session(st);
+  web_loop *raw = loop.release();
+  auto step = [](void *arg) {
+    auto *ctx = static_cast<web_loop *>(arg);
+    auto stop = [&] {
+      emscripten_cancel_main_loop();
+      auto &st_exit = state();
+      st_exit.in_run = false;
+      st_exit.slider_edit_id = 0;
+      st_exit.slider_edit_seen = false;
+      delete ctx;
+    };
+    try {
+      auto call = [&](bool &r) { ctx->on_frame(ctx->app_state, r); };
+      tick_frame(ctx->sdl, ctx->gui_ctx, ctx->running, call);
+      if (!ctx->running)
+        stop();
+    } catch (const std::exception &e) {
+      stop();
+      log::error("{}", e.what());
+    } catch (...) {
+      stop();
+      log::error("unknown error");
+    }
+  };
+  emscripten_set_main_loop_arg(step, raw, 0, false);
+#else
+  scoped_value run_guard(st.in_run, true);
+  reset_session(st);
+  scoped_value edit_id_guard(st.slider_edit_id, ImGuiID{0});
+  scoped_value edit_seen_guard(st.slider_edit_seen, false);
   sdl2 sdl(title);
   ig gui_ctx(sdl);
+  State app_state{std::forward<StateArgs>(state_args)...};
   st.app_title = (title && title[0] != '\0') ? title : "log";
-
   bool running = true;
-  auto tick = [&] {
-    SDL_Event event{};
-    while (sdl.poll_event(event)) {
-      // intercept F12 before Dear ImGui to toggle info/debug log level globally
-      if ((event.type == SDL_KEYDOWN || event.type == SDL_KEYUP) && event.key.keysym.sym == SDLK_F12) {
-        if (event.type == SDL_KEYDOWN && event.key.repeat == 0) {
-          const bool next = !log::debug_mode();
-          log::set_debug_mode(next);
-          log::info("log level: {}", next ? "debug" : "info");
-        }
-        continue;
-      }
-      gui_ctx.process_event(event);
-#ifndef __EMSCRIPTEN__
-      if (event.type == SDL_QUIT ||
-          (event.type == SDL_KEYDOWN && event.key.repeat == 0 && event.key.keysym.sym == SDLK_ESCAPE && !popup_open() &&
-           st.slider_edit_id == 0 && !ImGui::GetIO().WantTextInput))
-        running = false;
-#endif
-    }
-
-    sdl.begin_frame();
-    gui_ctx.begin_frame();
-
-    on_frame(running);
-
-    gui_ctx.end_frame();
-    sdl.end_frame();
-  };
-
-#ifdef __EMSCRIPTEN__
-  auto step = [](void *arg) { (*static_cast<decltype(tick) *>(arg))(); };
-  emscripten_set_main_loop_arg(step, &tick, 0, true);
-#else
+  auto call = [&](bool &r) { on_frame(app_state, r); };
   while (running)
-    tick();
+    tick_frame(sdl, gui_ctx, running, call);
 #endif
+}
+
+} // namespace detail
+
+// opens the SDL2/Dear ImGui loop for a stateless callback
+template <std::invocable<bool &> FrameFn> inline void run(const char *title, FrameFn &&on_frame) {
+  struct empty_state {};
+  detail::run_loop<empty_state>(
+      title, [fn = std::forward<FrameFn>(on_frame)](empty_state &, bool &running) mutable { fn(running); });
+}
+
+// opens the SDL2/Dear ImGui loop owning a default-constructed State instance across frames
+template <typename State, std::invocable<State &, bool &> FrameFn>
+  requires std::default_initializable<State>
+inline void run(const char *title, FrameFn &&on_frame) {
+  detail::run_loop<State>(title, std::forward<FrameFn>(on_frame));
+}
+
+// opens the SDL2/Dear ImGui loop taking ownership of initial app_state across frames
+template <typename State, std::invocable<std::decay_t<State> &, bool &> FrameFn>
+  requires std::constructible_from<std::decay_t<State>, State>
+inline void run(const char *title, State &&app_state, FrameFn &&on_frame) {
+  detail::run_loop<std::decay_t<State>>(title, std::forward<FrameFn>(on_frame), std::forward<State>(app_state));
 }
 
 } // namespace s::gui
